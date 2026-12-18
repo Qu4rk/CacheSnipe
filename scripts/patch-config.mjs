@@ -30,7 +30,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** True when this file is the entry point; the module is importable for tests. */
 export const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
@@ -119,17 +120,24 @@ export function stripJsonc(text) {
     }
     if (char === "/" && next === "/") {
       inLine = true;
+      out += " ";
       index += 1;
       continue;
     }
     if (char === "/" && next === "*") {
       inBlock = true;
+      out += " ";
       index += 1;
       continue;
     }
+    if (char === ",") {
+      const following = text[skipTrivia(text, index + 1)];
+      if (following === "}" || following === "]") continue;
+    }
     out += char;
   }
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  if (inBlock) throw new Error("Unterminated block comment");
+  return out;
 }
 
 function skipTrivia(text, index) {
@@ -207,7 +215,7 @@ export function valueRange(text, index) {
     return undefined;
   }
   let cursor = start;
-  while (cursor < text.length && !/[,\]}[\s]/.test(text[cursor])) cursor += 1;
+  while (cursor < text.length && !/[,\]}[\s/]/.test(text[cursor])) cursor += 1;
   return { start, end: cursor, kind: "primitive" };
 }
 
@@ -217,15 +225,15 @@ export function valueRange(text, index) {
  * what keeps a top-level lookup from matching a same-named nested key.
  */
 export function findKey(text, key, from = 0, to = text.length, requiredDepth) {
-  const needle = `"${key}"`;
   let cursor = skipTrivia(text, from);
   let depth = 0;
   while (cursor < to) {
+    cursor = skipTrivia(text, cursor);
     const char = text[cursor];
     if (char === '"') {
       const range = valueRange(text, cursor);
       if (!range) return undefined;
-      if ((requiredDepth === undefined || depth === requiredDepth) && text.slice(range.start, range.end) === needle) {
+      if ((requiredDepth === undefined || depth === requiredDepth) && JSON.parse(text.slice(range.start, range.end)) === key) {
         const colon = skipTrivia(text, range.end);
         if (text[colon] === ":") {
           const value = valueRange(text, colon + 1);
@@ -265,8 +273,8 @@ function formatValue(value, baseIndent) {
 }
 
 function rootObjectRange(text) {
-  const first = text.indexOf("{");
-  if (first === -1) throw new Error("no top-level object found");
+  const first = skipTrivia(text, 0);
+  if (text[first] !== "{") throw new Error("no top-level object found");
   const range = valueRange(text, first);
   if (!range) throw new Error("unbalanced top-level object");
   return range;
@@ -289,26 +297,14 @@ export function insertNamedMembers(text, object, entries, indentUnit = "  ") {
 
 /** Appends an item to an array value, matching the array's formatting. */
 export function appendArrayItem(text, array, item, indentUnit = "  ") {
-  const body = text.slice(array.start + 1, array.end - 1);
-  const serialized = JSON.stringify(item);
-  const multiline = body.includes("\n");
-  if (body.trim() === "") {
-    if (!multiline) return `${text.slice(0, array.start + 1)}${serialized}${text.slice(array.start + 1)}`;
-    const itemIndent = lineIndentAt(text, array.start) + indentUnit;
-    const closeIndent = lineIndentAt(text, array.start);
-    return `${text.slice(0, array.start + 1)}\n${itemIndent}${serialized}\n${closeIndent}${text.slice(array.start + 1)}`;
-  }
-  // Insert after the last non-whitespace character of the body, so the trailing
-  // newline+indent before `]` is preserved and the comma lands correctly.
-  let lastContent = array.start;
-  for (let index = array.end - 2; index > array.start; index -= 1) {
-    if (!/\s/.test(text[index])) {
-      lastContent = index;
-      break;
-    }
-  }
-  const separator = multiline ? `\n${lineIndentAt(text, array.start) + indentUnit}` : " ";
-  return `${text.slice(0, lastContent + 1)},${separator}${serialized}${text.slice(lastContent + 1)}`;
+  const last = arrayElementRanges(text, array).at(-1);
+  const lastEnd = last?.[1] ?? array.start + 1;
+  const comma = text[skipTrivia(text, lastEnd)] === "," ? skipTrivia(text, lastEnd) : undefined;
+  const oldTrivia = text.slice(comma === undefined ? lastEnd : comma + 1, array.end - 1);
+  const indent = lineIndentAt(text, array.start);
+  const separator = oldTrivia.includes("\n") ? `\n${indent + indentUnit}` : " ";
+  const prefix = text.slice(0, comma === undefined ? lastEnd : comma + 1) + (last && comma === undefined ? "," : "");
+  return prefix + oldTrivia.trimEnd() + separator + JSON.stringify(item) + oldTrivia.slice(oldTrivia.trimEnd().length) + text.slice(array.end - 1);
 }
 
 function member(text, key) {
@@ -401,52 +397,27 @@ export function mergeObjectAtPath(text, path, entries) {
  */
 function arrayElementRanges(text, array) {
   const ranges = [];
-  let depth = 0;
-  let inString = false;
-  let escape = false;
-  let elementStart = -1;
-  const push = (end) => {
-    if (elementStart !== -1) {
-      ranges.push([elementStart, end]);
-      elementStart = -1;
-    }
-  };
-  for (let index = array.start + 1; index < array.end - 1; index += 1) {
-    const char = text[index];
-    if (inString) {
-      if (escape) escape = false;
-      else if (char === "\\") escape = true;
-      else if (char === '"') {
-        inString = false;
-        if (depth === 0) push(index + 1);
-      }
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      if (depth === 0 && elementStart === -1) elementStart = index;
-      continue;
-    }
-    if (char === "{" || char === "[") {
-      if (depth === 0 && elementStart === -1) elementStart = index;
-      depth += 1;
-      continue;
-    }
-    if (char === "}" || char === "]") {
-      depth -= 1;
-      if (depth === 0) push(index + 1);
-      continue;
-    }
-    if (char === "," && depth === 0) {
-      push(index);
-      continue;
-    }
+  let cursor = skipTrivia(text, array.start + 1);
+  while (cursor < array.end - 1) {
+    const value = valueRange(text, cursor);
+    if (!value || value.end <= cursor) throw new Error("Invalid plugin array entry");
+    ranges.push([value.start, value.end]);
+    cursor = skipTrivia(text, value.end);
+    if (text[cursor] !== ",") break;
+    cursor = skipTrivia(text, cursor + 1);
   }
   return ranges;
 }
 
 function isOurPluginEntry(value, spec) {
-  return typeof value === "string" ? value === spec : Array.isArray(value) && value[0] === spec;
+  const entry = Array.isArray(value) ? value[0] : value;
+  if (entry === spec) return true;
+  if (typeof entry !== "string" || !entry.startsWith("file:") || !spec.startsWith("file:")) return false;
+  try {
+    return fileURLToPath(entry) === fileURLToPath(spec);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -455,7 +426,7 @@ function isOurPluginEntry(value, spec) {
  * entry is upgraded in place when options are now wanted, and a stale
  * `[spec, options]` entry is rewritten to the wanted options.
  */
-export function ensurePluginEntry(text, spec, wanted) {
+export function ensurePluginEntry(text, spec, wanted, previousSpecs = [], preserveOptions = false) {
   const found = member(text, "plugin");
   if (!found) return insertNamedMembers(text, rootObjectRange(text), [["plugin", [wanted]]]);
   if (found.value.kind !== "array") throw new Error('"plugin" exists but is not an array; refusing to patch');
@@ -463,13 +434,28 @@ export function ensurePluginEntry(text, spec, wanted) {
   const mine = [];
   for (const [start, end] of arrayElementRanges(text, found.value)) {
     const value = JSON.parse(stripJsonc(text.slice(start, end)));
-    if (isOurPluginEntry(value, spec)) mine.push({ start, end, value });
+    if (isOurPluginEntry(value, spec) || previousSpecs.some((previous) => isOurPluginEntry(value, previous))) {
+      mine.push({ start, end, value });
+    }
   }
   if (mine.length > 1) throw new Error(`"plugin" contains ${mine.length} entries for ${spec}; refusing to patch`);
   if (mine.length === 1) {
     if (JSON.stringify(mine[0].value) === JSON.stringify(wanted)) return text;
-    // Splice the exact element range, preserving every other byte of the document.
-    const replaced = text.slice(0, mine[0].start) + JSON.stringify(wanted) + text.slice(mine[0].end);
+    const entry = mine[0];
+    let replacement = JSON.stringify(wanted);
+    if (preserveOptions && Array.isArray(entry.value) && Array.isArray(wanted)) {
+      replacement = text.slice(entry.start, entry.end);
+      const [url, options] = arrayElementRanges(replacement, valueRange(replacement, 0));
+      if (options) {
+        for (const [key, value] of Object.entries(wanted[1])) {
+          if (!isDeepStrictEqual(entry.value[1][key], value)) {
+            replacement = setMember(replacement, valueRange(replacement, options[0]), key, value);
+          }
+        }
+        replacement = replaceRange(replacement, { start: url[0], end: url[1] }, JSON.stringify(spec));
+      }
+    }
+    const replaced = replaceRange(text, entry, replacement);
     const check = member(replaced, "plugin");
     if (!check) throw new Error("plugin array vanished while replacing the entry");
     const checkEntries = JSON.parse(stripJsonc(replaced.slice(check.value.start, check.value.end)));
@@ -477,6 +463,48 @@ export function ensurePluginEntry(text, spec, wanted) {
     return replaced;
   }
   return appendArrayItem(text, found.value, wanted);
+}
+
+export function preparePluginInstall(text, { pluginSpec, previousSpecs, mode, statsDir }) {
+  let before;
+  try {
+    before = JSON.parse(stripJsonc(text));
+  } catch {
+    throw new Error("Cannot parse OpenCode configuration as JSONC");
+  }
+  if (!before || typeof before !== "object" || Array.isArray(before)) {
+    throw new Error("OpenCode config must be an object");
+  }
+  if (Object.hasOwn(before, "plugin") && !Array.isArray(before.plugin)) throw new Error('"plugin" must be an array');
+  const root = rootObjectRange(text);
+  const pluginMember = findKey(text, "plugin", root.start, root.end, 1);
+  if (pluginMember && findKey(text, "plugin", pluginMember.value.end, root.end, 0)) {
+    throw new Error('Multiple top-level "plugin" keys found');
+  }
+  const plugins = before.plugin ?? [];
+  const ours = (entry) => [pluginSpec, ...previousSpecs].some((spec) => isOurPluginEntry(entry, spec));
+  const existing = plugins.filter(ours);
+  if (existing.length > 1) throw new Error("multiple CacheSnipe entries found");
+  const oldOptions = Array.isArray(existing[0]) ? existing[0][1] : undefined;
+  if (oldOptions !== undefined && (!oldOptions || typeof oldOptions !== "object" || Array.isArray(oldOptions))) {
+    throw new Error("CacheSnipe plugin options must be an object");
+  }
+  const options = { ...oldOptions };
+  if (mode !== undefined) {
+    options.strictFreeze = mode === "strict";
+    options.mode = mode;
+  }
+  if (statsDir !== undefined) options.statsDir = statsDir;
+  if (options.statsDir !== undefined && (typeof options.statsDir !== "string" || !options.statsDir)) {
+    throw new Error("CacheSnipe statsDir must be a nonempty path");
+  }
+  const wanted = oldOptions || Object.keys(options).length > 0 ? [pluginSpec, options] : pluginSpec;
+  const patched = ensurePluginEntry(text, pluginSpec, wanted, previousSpecs, true);
+  const expected = existing.length ? plugins.map((entry) => ours(entry) ? wanted : entry) : [...plugins, wanted];
+  if (!isDeepStrictEqual(JSON.parse(stripJsonc(patched)), { ...before, plugin: expected })) {
+    throw new Error("patch would change unrelated settings");
+  }
+  return { patched, statsDir: options.statsDir };
 }
 
 /** Applies every CacheSnipe setting to one config document. */

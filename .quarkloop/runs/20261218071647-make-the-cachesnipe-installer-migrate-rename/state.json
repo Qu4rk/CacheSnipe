@@ -1,0 +1,41 @@
+{
+  "base_commit": "7b5546945f9aa67b4ad0f5ca478dedc158df3555",
+  "blocked_from": null,
+  "blocker": null,
+  "candidate_head": "7b5546945f9aa67b4ad0f5ca478dedc158df3555",
+  "convergence_continue_count": 0,
+  "created_at": "2026-12-18T07:16:47Z",
+  "escalation_reason": null,
+  "last_convergence_action": null,
+  "last_convergence_actor": null,
+  "last_convergence_reason": null,
+  "last_review_fingerprints": {
+    "install.sh": "0716928fe6e6771dd3d2fde2815ab9786e9e87c14ac1807d6286f946bd33833d",
+    "scripts/install.mjs": "cb4445a2fe324a6085103a3641abfc4c65f7d60947ac9107c222b94e4ba7ef89",
+    "scripts/install.test.mjs": "ba25a862b5916859723a51bcab40a5bc82d5cc719e1fe39cee2b937fd14498ef",
+    "scripts/patch-config.mjs": "08f7cdd7db6d081524f4cc036a313525afbccb4ef0fbe565508f8157758ef233",
+    "scripts/patch-config.test.mjs": "f0172abbc9521dba2b7a7b4ea3d03f2e20fbfab93b56e6f92b94bb4635a8673b"
+  },
+  "last_reviewed_head": "7b5546945f9aa67b4ad0f5ca478dedc158df3555",
+  "latest_verdict": "APPROVED",
+  "max_replans": 1,
+  "max_review_rounds": 3,
+  "phase": "APPROVED",
+  "plan_revision": 1,
+  "replan_count": 0,
+  "review_gate": {
+    "failed_required_ac": 0,
+    "open_findings": 0,
+    "unverified_required_ac": 0
+  },
+  "review_round": 3,
+  "run_id": "20261218071647-make-the-cachesnipe-installer-migrate-rename",
+  "schema_version": 2,
+  "senior_author_actor": null,
+  "senior_authored_delta": false,
+  "senior_recovery_active": false,
+  "senior_recovery_count": 0,
+  "senior_recovery_required": false,
+  "task": "Make the CacheSnipe installer migrate renamed paths safely",
+  "updated_at": "2026-12-18T07:23:44Z"
+}

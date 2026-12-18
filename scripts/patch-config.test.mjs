@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertPreserved, countOurPluginEntries, isPatched, patchConfigText, stripJsonc } from "./patch-config.mjs";
+import { assertPreserved, countOurPluginEntries, isPatched, patchConfigText, preparePluginInstall, stripJsonc } from "./patch-config.mjs";
 
 const OPTIONS = {
   pluginSpec: "file:///repo/dist/src/plugin.js",
@@ -140,4 +140,55 @@ test("insertions use the document's own indentation", () => {
   const fourSpaces = '{\n    "provider": {}\n}\n';
   const patched = patchConfigText(fourSpaces, OPTIONS);
   assert.ok(patched.includes('\n    "compaction": {'), "members must use the file's 4-space indent");
+});
+
+test("install migration recognizes a legacy URL with spaces and retains comments and string values", () => {
+  const text = `// sample {
+{
+  "plugin": [
+    // Do not match the literal "file:///test"
+    ["file:///old repo/plugin.js", {
+      // keep beside the label
+      "label": "sample,}",
+      "strictFreeze": true/* keep toggle explanation */,
+    }],
+    "foreign" // still here
+  ]
+}
+`;
+  const { patched } = preparePluginInstall(text, {
+    pluginSpec: OPTIONS.pluginSpec,
+    previousSpecs: ["file:///old%20repo/plugin.js"],
+    mode: "safe",
+  });
+  assert.deepEqual(parse(patched).plugin, [[OPTIONS.pluginSpec, { label: "sample,}", strictFreeze: false, mode: "safe" }], "foreign"]);
+  for (const line of text.split("\n").filter((line) => line.trim().startsWith("//"))) assert.ok(patched.includes(line));
+  assert.ok(patched.includes('"foreign" // still here'));
+  assert.ok(patched.includes('false/* keep toggle explanation */'));
+});
+
+test("installer can append to an array with an inline comment or a trailing comma", () => {
+  for (const text of ['{"plugin":["foreign" // important\n]}', '{"plugin":["foreign", /* important */]}']) {
+    const { patched } = preparePluginInstall(text, { pluginSpec: OPTIONS.pluginSpec, previousSpecs: [] });
+    assert.deepEqual(parse(patched).plugin, ["foreign", OPTIONS.pluginSpec]);
+    assert.match(patched, /important/);
+  }
+});
+
+test("installer rejects ambiguous or invalid configurations without printing source text", () => {
+  const options = { pluginSpec: OPTIONS.pluginSpec, previousSpecs: [] };
+  assert.throws(() => preparePluginInstall('{"plugin":[], "plu\\u0067in":[]}', options), /Multiple top-level/);
+  for (const text of ['{"provider": PLACEHOLDER}', '{"plugin":[]} /* unclosed', '{"enabled":tr/* comment */ue}']) {
+    assert.throws(() => preparePluginInstall(text, options), { message: "Cannot parse OpenCode configuration as JSONC" });
+  }
+});
+
+test("installer retains a comment in an otherwise empty options tuple", () => {
+  const text = '{"plugin":[["file:///old/plugin.js",{/* keep settings note */}]]}';
+  const { patched } = preparePluginInstall(text, {
+    pluginSpec: OPTIONS.pluginSpec,
+    previousSpecs: ["file:///old/plugin.js"],
+  });
+  assert.match(patched, /keep settings note/);
+  assert.deepEqual(parse(patched).plugin, [[OPTIONS.pluginSpec, {}]]);
 });
