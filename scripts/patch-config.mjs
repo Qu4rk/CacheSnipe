@@ -56,9 +56,9 @@ const apply = args.includes("--apply");
 const dryRun = args.includes("--dry-run") || !apply;
 const pluginSpec = flag("--plugin-spec");
 const strictFreeze = args.includes("--strict-freeze");
-const compactionModel = flag("--compaction-model") ?? "deepseek/deepseek-v4-flash";
+const compactionModel = flag("--compaction-model") ?? "deepseek/deepseek-flash";
 const compactionTemperature = Number(flag("--compaction-temperature") ?? "0");
-const smallModel = flag("--small-model") ?? "deepseek/deepseek-v4-flash";
+const smallModel = flag("--small-model") ?? "deepseek/deepseek-flash";
 
 /** The plugin entry this configuration should carry, options included. */
 function wantedPluginEntry() {

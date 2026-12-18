@@ -2,7 +2,7 @@
 /**
  * cache-probe — controlled cache experiment against the official DeepSeek API.
  *
- * Answers one question with evidence instead of inference: do `deepseek-v4-flash`
+ * Answers one question with evidence instead of inference: do `deepseek-flash`
  * and `deepseek-v4-pro` cache identically?
  *
  * Method. Each model is sent a sequence of requests sharing a byte-identical,
@@ -38,10 +38,11 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const DEFAULT_MODELS = ["deepseek-v4-flash", "deepseek-v4-pro"];
+import catalog from "../src/deepseek-models.json" with { type: "json" };
+
+const DEFAULT_MODELS = Object.keys(catalog.models);
 const DEFAULT_BASE = "https://api.deepseek.com";
 const AUTH_PATH = join(homedir(), ".local", "share", "opencode", "auth.json");
-const MODELS_PATH = join(homedir(), ".cache", "opencode", "models.json");
 
 /** ~36 tokens/line below, so 130 lines lands near 4.7k tokens. */
 const DEFAULT_LINES = 130;
@@ -85,14 +86,8 @@ function loadKey() {
 }
 
 function loadPrice(modelID) {
-  try {
-    const models = JSON.parse(readFileSync(MODELS_PATH, "utf8"));
-    const cost = models?.deepseek?.models?.[modelID]?.cost;
-    if (!cost) return undefined;
-    return { input: cost.input ?? 0, output: cost.output ?? 0, cacheRead: cost.cache_read ?? 0 };
-  } catch {
-    return undefined;
-  }
+  const canonical = Object.hasOwn(catalog.aliases, modelID) ? catalog.aliases[modelID] : modelID;
+  return Object.hasOwn(catalog.models, canonical) ? catalog.models[canonical].offPeak : undefined;
 }
 
 /**
@@ -153,14 +148,13 @@ async function callModel({ base, key, model, messages, timeoutMs = 120000 }) {
   const elapsedMs = Date.now() - started;
   const text = await response.text();
   if (!response.ok) {
-    const snippet = text.replace(/\s+/g, " ").slice(0, 400);
-    throw new Error(`${model}: HTTP ${response.status} — ${snippet}`);
+    throw new Error(`${model}: HTTP ${response.status}`);
   }
   let body;
   try {
     body = JSON.parse(text);
   } catch {
-    throw new Error(`${model}: response was not JSON — ${text.slice(0, 200)}`);
+    throw new Error(`${model}: response was not JSON`);
   }
   const usage = body.usage ?? {};
   // OpenAI-compatible: prompt_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens.
@@ -216,7 +210,7 @@ async function probeModel(opts, key, model) {
   const prefixA = buildPrefix(SEED_A, opts.lines, nonce);
   const prefixB = buildPrefix(SEED_B, opts.lines, nonce);
   const turn = (prefix, question) => [{ role: "system", content: system.content }, { role: "user", content: `${prefix}\n\nQuestion: ${question}` }];
-  const price = loadPrice(model);
+  const price = opts.base === DEFAULT_BASE ? loadPrice(model) : undefined;
   const rows = [];
 
   const call = async (phase, messages, note) => {
@@ -277,59 +271,9 @@ function verdict(result) {
   };
 }
 
-/**
- * What the experiment established (see README, "Cache probe"): both models hit in
- * 128-token blocks, the tail beyond the last persisted block is always fresh, and a
- * warm ratio therefore approaches 100% as the prompt grows. So the reading below
- * reports the residue and the block alignment rather than pass/fail against the
- * docs' prose examples.
- */
 function reading(result) {
-  const by = Object.fromEntries(result.rows.map((row) => [row.phase, row]));
-  const lines = [];
-  const cold = by.cold;
-  if (cold) {
-    if ((cold.hit ?? 0) > 0) {
-      lines.push(
-        `cold      ${pct(cold.hit, cold.promptTokens)} — prefix A was still on DeepSeek's disk cache from an earlier run` +
-          ` (persistence across processes; --nonce gives a real baseline)`,
-      );
-    } else {
-      lines.push("cold      0.0% — first contact with the prefix misses");
-    }
-  }
-  const warm = by.repeat;
-  if (warm) {
-    const residue = (warm.promptTokens ?? 0) - (warm.hit ?? 0);
-    lines.push(
-      `repeat    ${pct(warm.hit, warm.promptTokens)} — ${hitBlocks(warm)}; ${residue} tail tokens always re-sent`,
-    );
-  }
-  const appended = by.append;
-  if (appended) lines.push(`append    ${pct(appended.hit, appended.promptTokens)} — the appended turn hits the whole prior prefix`);
-  const branched = by.branch;
-  if (branched) lines.push(`branch    ${pct(branched.hit, branched.promptTokens)} — a diverging tail still hits the shared blocks`);
-  const fresh2 = by.fresh2;
-  if (fresh2) {
-    lines.push(
-      `fresh2    ${pct(fresh2.hit, fresh2.promptTokens)} — docs Example 2 predicts a miss here, but every complete` +
-        ` 128-token block the first request persisted still hits; the documented miss needs a prefix with no persisted block`,
-    );
-  }
-  const aligned = result.rows.filter((row) => (row.hit ?? 0) > 0).map((row) => row.hit % 128 === 0);
-  if (aligned.length > 0) {
-    lines.push(
-      aligned.every(Boolean)
-        ? "blocks    every hit is a whole number of 128-token blocks → 128-token cache granularity"
-        : `blocks    not 128-aligned (hits: ${result.rows.filter((r) => (r.hit ?? 0) > 0).map((r) => r.hit).join(", ")}) — quantization may differ`,
-    );
-  }
-  return lines;
-}
-
-function hitBlocks(row) {
-  if (typeof row.hit !== "number") return "no hit tokens reported";
-  return `${row.hit} tokens (${(row.hit / 128).toFixed(row.hit % 128 === 0 ? 0 : 2)} x 128)`;
+  return result.rows.map((row) =>
+    `${row.phase.padEnd(9)} ${pct(row.hit, row.promptTokens)} cached input, ${formatTokens(row.hit)} cached and ${formatTokens(row.miss)} uncached tokens`);
 }
 
 function buildTable(results) {
@@ -337,7 +281,7 @@ function buildTable(results) {
   const lines = [`${header[0].padEnd(20)}${header.slice(1, 6).map((h) => h.padStart(9)).join("")}${header[6].padStart(12)}`];
   for (const result of results) {
     const v = verdict(result);
-    const total = result.rows.reduce((sum, row) => sum + (row.cost ?? 0), 0);
+    const total = result.price ? result.rows.reduce((sum, row) => sum + (row.cost ?? 0), 0) : undefined;
     lines.push(
       `${result.model.padEnd(20)}${[v.cold, v.repeat, v.append, v.branch, v.fresh2].map((r) => ratioPct(r).padStart(9)).join("")}${usd(total).padStart(12)}`,
     );
@@ -353,14 +297,12 @@ async function main() {
   }
   const key = loadKey();
   console.log(
-    `cache-probe  base=${opts.base}  prefix=${opts.lines} lines/model  settle=${opts.settle}ms  ` +
-      `cold=${opts.nonce ? "guaranteed (nonce)" : "reused unless --nonce"}`,
+    `cache-probe  prefix=${opts.lines} lines/model  settle=${opts.settle}ms  salted=${opts.nonce}`,
   );
-  console.log(`credential: loaded (${key.length} chars, ${key.slice(0, 3)}…)\n`);
 
   const results = [];
   for (const model of opts.models) {
-    console.log(`${model}${loadPrice(model) ? "" : "  (no price in models.json)"}`);
+    console.log(`${model}${opts.base === DEFAULT_BASE && loadPrice(model) ? "" : "  (price unavailable)"}`);
     try {
       results.push(await probeModel(opts, key, model));
     } catch (error) {
@@ -375,6 +317,7 @@ async function main() {
   }
 
   console.log("=== cache-hit ratio per phase (hit / prompt tokens) ===");
+  console.log(`Cost figures use published off-peak rates checked ${catalog.verifiedOn}.`);
   console.log(buildTable(results));
   for (const result of results) {
     console.log(`  prefix sha256 (a/b): ${result.prefixes?.a} / ${result.prefixes?.b}  [${result.model}]`);
@@ -410,7 +353,7 @@ async function main() {
       console.log(`  ${phase.padEnd(8)} ${same(a[phase], b[phase])}`);
     }
     const hitRatio = flash.rows[1]?.hit && pro.rows[1]?.hit;
-    if (hitRatio) {
+    if (hitRatio && flash.price && pro.price) {
       console.log(
         `  warm cost: flash ${usd(costOf(flash.price, flash.rows[1]))}/req vs pro ${usd(costOf(pro.price, pro.rows[1]))}/req` +
           ` (pro input is ${(pro.price.input / flash.price.input).toFixed(2)}x flash)`,

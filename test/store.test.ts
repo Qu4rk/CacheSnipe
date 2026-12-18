@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { estimateSavings, estimateUncached, fallbackPriceTable, loadPriceTable, parsePriceTable } from "../src/prices.js";
-import { hitRateOf, prefixLost, renderGraph, renderSummary, warmHitRate } from "../src/render.js";
+import { estimateSavings, estimateUncached, fallbackPriceTable, loadPriceTable, parsePriceTable, savingsAt } from "../src/prices.js";
+import { hitRateOf, cacheReadDrop, renderGraph, renderSummary, warmHitRate } from "../src/render.js";
 import { mergeSessions, StatsStore, storePaths } from "../src/store.js";
 import { createLogger } from "../src/log.js";
 import { MAX_HISTORY_POINTS } from "../src/types.js";
@@ -68,7 +68,7 @@ test("write/read roundtrip and derived reports", () => {
 
     const summary = readFileSync(paths.summary, "utf8");
     assert.ok(summary.includes("ses_sample"));
-    assert.ok(summary.includes("est. saved"));
+    assert.ok(summary.includes("est. read discount"));
     assert.ok(summary.includes("prefix breaks"));
     assert.ok(summary.includes("trend (last 3 turns)"));
     assert.ok(!summary.includes("WARNING: prune is not disabled"), "no warning when prune is unset");
@@ -97,7 +97,7 @@ test("the rendered report names the session that was flushed, not a placeholder"
     const summary = readFileSync(paths.summary, "utf8");
     assert.ok(summary.includes("this session  ses_sample  deepseek/deepseek-v4-flash"), summary.slice(0, 200));
     assert.ok(!summary.includes("nothing observed yet"));
-    assert.ok(summary.includes("prefix lost (turns 2+)"));
+    assert.ok(summary.includes("cache read drops"));
     assert.ok(summary.includes("trend (last 3 turns)"));
     assert.ok(readFileSync(paths.graph, "utf8").includes("turn     hit%"), "the graph follows the same session");
   } finally {
@@ -164,19 +164,19 @@ test("failed write stays pending for retry without duplication (AC-03)", () => {
   }
 });
 
-test("prefix lost is 0 while reads grow and counts a re-sent prefix", () => {
+test("cache read drops are zero while reads grow", () => {
   const growing = [
     { turn: 1, at: 0, cacheRead: 0, missInput: 1_000, output: 0, cost: 0, hitRate: 0 },
     { turn: 2, at: 0, cacheRead: 1_000, missInput: 500, output: 0, cost: 0, hitRate: 0.66 },
     { turn: 3, at: 0, cacheRead: 4_000, missInput: 200, output: 0, cost: 0, hitRate: 0.95 },
   ];
-  assert.equal(prefixLost(growing), 0, "reads only grew, so no cached prefix was re-sent");
-  assert.equal(prefixLost(sampleStats().history), 0);
-  assert.equal(prefixLost([]), 0);
+  assert.equal(cacheReadDrop(growing), 0, "reads only grew, so no cached prefix was re-sent");
+  assert.equal(cacheReadDrop(sampleStats().history), 0);
+  assert.equal(cacheReadDrop([]), 0);
 
   // A cold reset: turn 3 reads less than turn 2 had cached.
   const reset = [...growing, { turn: 4, at: 0, cacheRead: 300, missInput: 6_000, output: 0, cost: 0, hitRate: 0.05 }];
-  assert.equal(prefixLost(reset), 3_700);
+  assert.equal(cacheReadDrop(reset), 3_700);
 });
 
 test("the summary warns when compaction.prune is not disabled", () => {
@@ -238,21 +238,21 @@ test("prices come from models.json and savings use the cache-read delta", () => 
   });
   const flash = table.get("deepseek", "deepseek-v4-flash");
   assert.ok(flash);
-  assert.equal(flash?.origin, "models.json");
+  assert.equal(flash?.origin, "deepseek");
   assert.ok(Math.abs(estimateSavings(flash, 1_000_000) - 0.147) < 1e-9);
   assert.ok(
     Math.abs(
       estimateUncached(flash, { input: 0, output: 0, reasoning: 0, cacheRead: 1_000_000, cacheWrite: 0, cost: 0 }) - 0.15,
     ) < 1e-9,
   );
-  assert.ok(Math.abs((table.get("deepseek", "deepseek-v4-pro")?.input ?? 0) - 0.435) < 1e-9);
+  assert.ok(Math.abs((table.get("deepseek", "deepseek-v4-pro")?.input ?? 0) - 0.66) < 1e-9);
 });
 
 test("the fallback table is used when models.json is unreadable", () => {
   const table = loadPriceTable("/nonexistent/models.json");
   assert.equal(table.origin, "fallback");
   assert.equal(fallbackPriceTable().get("deepseek", "deepseek-v4-flash")?.cacheRead, 0.003);
-  assert.equal(fallbackPriceTable().get("deepseek", "deepseek-v4-pro")?.input, 0.435);
+  assert.equal(fallbackPriceTable().get("deepseek", "deepseek-v4-pro")?.input, 0.66);
 });
 
 test("a corrupt session record is skipped instead of breaking the report", () => {
@@ -329,4 +329,43 @@ test("healing leaves a capped, consistent record alone", () => {
   } finally {
     ctx.cleanup();
   }
+});
+
+test("cache discount uses exact provider pricing and published DeepSeek tariff bands", () => {
+  const table = parsePriceTable({
+    deepseek: { models: { "deepseek-v4-pro": { cost: { input: 0.435, output: 0.87, cache_read: 0.003625 } } } },
+    opencode: { models: { "deepseek-flash": { cost: { input: 0, output: 0, cache_read: 0 } } } },
+    custom: { models: { "deepseek-flash": { cost: { input: 2, output: 5 } } } },
+  });
+  const pro = table.get("deepseek", "deepseek-v4-pro");
+  assert.ok(pro);
+  assert.deepEqual(pro.peak, { input: 1.32, output: 3.96, cacheRead: 0.044 });
+  assert.equal(pro.input, 0.66);
+  assert.equal(pro.output, 1.98);
+  assert.equal(pro.cacheRead, 0.022);
+  assert.deepEqual(table.get("deepseek", "deepseek-v4-flash-vision-exp"), table.get("deepseek", "deepseek-flash"));
+  assert.equal(table.get("router", "deepseek-flash"), undefined);
+  assert.equal(table.get("custom", "deepseek-flash"), undefined);
+  assert.equal(table.get("opencode", "deepseek-flash")?.input, 0);
+  assert.deepEqual(savingsAt(pro, 1_000_000), [0.638, 1.276]);
+  const peak = Date.parse("2026-12-18T01:00:00Z");
+  assert.deepEqual(savingsAt(pro, 1_000_000, peak), [0.638, 1.276]);
+  assert.deepEqual(savingsAt(pro, 1_000_000, peak, true), [0.638, 0.638]);
+  assert.deepEqual(savingsAt(pro, 1_000_000, peak, false), [1.276, 1.276]);
+  assert.deepEqual(savingsAt(pro, 1_000_000, Date.parse("2026-12-18T04:00:00Z")), [0.638, 0.638]);
+  assert.deepEqual(savingsAt(pro, 1_000_000, Date.parse("2026-12-19T01:00:00Z")), [0.638, 0.638]);
+});
+
+test("the summary quotes each cached turn at its own route's price", () => {
+  const at = Date.parse("2026-12-19T01:00:00Z");
+  const stats = sampleStats({ providerID: "deepseek", modelID: "deepseek-flash", cacheRead: 2_000_000 });
+  const makePoint = (turn: number, modelID: string) => ({
+    turn, at, requestAt: at, route: { modelID, providerID: "deepseek" },
+    cacheRead: 1_000_000, missInput: 0, output: 1, cost: 0, hitRate: 1,
+  });
+  stats.history = [makePoint(1, "deepseek-v4-pro"), makePoint(2, "deepseek-flash")];
+  const summary = () => renderSummary({ current: stats, sessions: [stats], priceTable: fallbackPriceTable() });
+  assert.match(summary(), /est\. read discount    \$0\.7850/);
+  stats.history.shift();
+  assert.match(summary(), /unavailable \(incomplete history\)/);
 });

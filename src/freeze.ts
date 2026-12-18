@@ -309,7 +309,7 @@ export function createSystemTransform(deps: FreezeDeps): NonNullable<Hooks["expe
     ) {
       registry.note(
         session,
-        "cache likely evicted after an idle gap (disk cache expires in hours): suggest /cache-warm before the next large turn",
+        "cache availability is uncertain after an idle gap. /cache-warm previews an experimental repeat-request check",
       );
     }
 

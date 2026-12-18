@@ -1,4 +1,4 @@
-import { estimateSavings, estimateUncached, formatTokens, formatUsd, type PriceTable } from "./prices.js";
+import { DEEPSEEK_PRICE_DATE, savingsAt, formatTokens, formatUsd, type PriceTable } from "./prices.js";
 import type { SessionStats, TurnPoint } from "./types.js";
 
 /**
@@ -31,7 +31,7 @@ export function hitRateOf(stats: Pick<SessionStats, "cacheRead" | "missInput">):
   return denom === 0 ? 0 : stats.cacheRead / denom;
 }
 
-/** Hit rate over turns 2+ only: turn 1 is cold by definition and must not dent the target. */
+/** Cached input share over the recorded turns after the first. */
 export function warmHitRate(history: TurnPoint[]): number {
   const warm = history.filter((point) => point.turn > 1);
   if (warm.length === 0) return 0;
@@ -45,14 +45,8 @@ export function warmHitRate(history: TurnPoint[]): number {
   return denom === 0 ? 0 : read / denom;
 }
 
-/**
- * Tokens of previously cached prefix that had to be uploaded again: the honest
- * prefix-health measure. Every turn also sends its own new content (tool output,
- * your message), which is miss input no matter how perfect the prefix is, so a hit
- * rate alone cannot tell a broken chain from a healthy agentic turn. Reads grow
- * while the chain is intact, so this stays 0.
- */
-export function prefixLost(history: TurnPoint[]): number {
+/** Sum of decreases between consecutive observations of cached input. */
+export function cacheReadDrop(history: TurnPoint[]): number {
   let lost = 0;
   for (let index = 1; index < history.length; index += 1) {
     lost += Math.max(0, (history[index - 1]?.cacheRead ?? 0) - (history[index]?.cacheRead ?? 0));
@@ -67,44 +61,63 @@ export function pct(rate: number): string {
 function trendLines(stats: SessionStats): string[] {
   const lines: string[] = [];
   for (const point of stats.history.slice(-20)) {
-    const cold = point.turn === 1 ? "  cold (first request of the session)" : "";
+    const first = point.turn === 1 ? "  first observed turn" : "";
     lines.push(
-      `  ${String(point.turn).padStart(3)}  ${pct(point.hitRate).padStart(6)}  ${bar(point.hitRate)} ${cold}`,
+      `  ${String(point.turn).padStart(3)}  ${pct(point.hitRate).padStart(6)}  ${bar(point.hitRate)} ${first}`,
     );
   }
   return lines.length > 0 ? lines : ["  (no turns recorded yet)"];
 }
 
+function formatRange([low, high]: readonly [number, number]): string {
+  return low === high ? formatUsd(low) : `${formatUsd(low)}–${formatUsd(high)}`;
+}
+
+function discountForSession(stats: SessionStats, table: PriceTable): string {
+  let accounted = 0;
+  const range: [number, number] = [0, 0];
+  let free = true;
+  for (const point of stats.history) {
+    if (point.cacheRead === 0) continue;
+    const price = point.route && table.get(point.route.providerID, point.route.modelID);
+    if (!price) return "unavailable (missing route or price)";
+    const [low, high] = savingsAt(price, point.cacheRead, point.requestAt);
+    accounted += point.cacheRead;
+    free &&= price.input === 0;
+    range[0] += low;
+    range[1] += high;
+  }
+  if (accounted !== stats.cacheRead) return "unavailable (incomplete history)";
+  return free && accounted > 0 ? "free input" : formatRange(range);
+}
+
 function sessionSection(
   stats: SessionStats,
-  price: ReturnType<PriceTable["get"]>,
+  table: PriceTable,
   config: ConfigSnapshot | undefined,
 ): string[] {
-  const usage = {
-    input: stats.missInput,
-    output: stats.output,
-    reasoning: stats.reasoning,
-    cacheRead: stats.cacheRead,
-    cacheWrite: stats.cacheWrite,
-    cost: stats.cost,
+  const price = table.get(stats.providerID, stats.modelID);
+  const rate = (key: "cacheRead" | "input") => {
+    if (!price) return "unknown price";
+    const range = price.peak ? `–$${price.peak[key]}` : "";
+    return `$${price[key]}${range}/1M`;
   };
-  const uncached = estimateUncached(price, usage);
-  const saved = estimateSavings(price, stats.cacheRead);
-  const savingsPct = uncached > 0 ? (saved / uncached) * 100 : 0;
   const warm = warmHitRate(stats.history);
-  const lost = prefixLost(stats.history);
+  const drop = cacheReadDrop(stats.history);
   const lines: string[] = [
     `this session  ${stats.sessionID}  ${stats.providerID}/${stats.modelID}`,
     `  turns                 ${stats.turns} assistant messages / ${stats.requests} requests`,
     `  hit rate (turns 2+)   ${warm === 0 && stats.history.length <= 1 ? "n/a (single turn so far)" : pct(warm)}   ${bar(warm)}`,
-    `  prefix lost (turns 2+) ${formatTokens(lost)} tok   ${lost === 0 ? "chain intact (no cached prefix re-sent)" : "cached prefix was re-sent; check the breaks below"}`,
-    `                        (hit rate excludes each turn's own new content, which cannot be cached)` ,
-    `  cache read            ${formatTokens(stats.cacheRead)} tok  @ ${price ? `$${price.cacheRead}/1M` : "unknown price"}`,
-    `  miss input            ${formatTokens(stats.missInput)} tok  @ ${price ? `$${price.input}/1M` : "unknown price"}`,
+    `  cache read drops     ${formatTokens(drop)} tok across reported turns`,
+    `  cache read            ${formatTokens(stats.cacheRead)} tok`,
+    `  miss input            ${formatTokens(stats.missInput)} tok`,
     `  cache write           ${formatTokens(stats.cacheWrite)} tok`,
     `  output                ${formatTokens(stats.output)} tok   reasoning ${formatTokens(stats.reasoning)} tok`,
     `  reported cost         ${formatUsd(stats.cost)}`,
-    `  if nothing had cached ${formatUsd(uncached)}   ->   est. saved ${formatUsd(saved)} (${savingsPct.toFixed(0)}%)`,
+    `  est. read discount    ${discountForSession(stats, table)}`,
+    `  latest route rates    cache read ${rate("cacheRead")}, input ${rate("input")}`,
+    ...(stats.history.some((point) => point.route?.providerID === "deepseek") || price?.origin === "deepseek"
+      ? [`  rate reference        DeepSeek ${DEEPSEEK_PRICE_DATE} rates, range when tariff is uncertain`] : []),
     `  prefix breaks         ${stats.prefixBreaks}`,
     `  system prompt breaks  ${stats.systemPromptBreaks}`,
     `  rewinds               ${stats.rewinds}    compactions ${stats.compactions}`,
@@ -147,19 +160,19 @@ export function renderSummary(input: {
 }): string {
   const now = input.now ?? Date.now();
   const lines: string[] = [
-    "CacheSnipe: DeepSeek prompt-cache report",
+    "CacheSnipe: prompt cache report",
     `generated ${new Date(now).toISOString()}`,
     "",
   ];
 
   if (input.current) {
-    lines.push(...sessionSection(input.current, input.priceTable.get(input.current.providerID, input.current.modelID), input.config));
+    lines.push(...sessionSection(input.current, input.priceTable, input.config));
     lines.push("");
     lines.push(`trend (last ${Math.min(20, input.current.history.length)} turns)`);
     lines.push(...trendLines(input.current));
     lines.push("");
   } else {
-    lines.push("this session  (not a DeepSeek session, or nothing observed yet)");
+    lines.push("this session  (nothing observed yet)");
     lines.push("");
   }
 
@@ -167,10 +180,6 @@ export function renderSummary(input: {
   const read = withUsage.reduce((sum, session) => sum + session.cacheRead, 0);
   const miss = withUsage.reduce((sum, session) => sum + session.missInput, 0);
   const cost = withUsage.reduce((sum, session) => sum + session.cost, 0);
-  const saved = withUsage.reduce(
-    (sum, session) => sum + estimateSavings(input.priceTable.get(session.providerID, session.modelID), session.cacheRead),
-    0,
-  );
   const dirs = new Set(withUsage.map((session) => session.directory));
   const breaks = withUsage.reduce((sum, session) => sum + session.prefixBreaks, 0);
   const promptBreaks = withUsage.reduce((sum, session) => sum + session.systemPromptBreaks, 0);
@@ -182,7 +191,6 @@ export function renderSummary(input: {
   lines.push(`  miss input            ${formatTokens(miss)} tok`);
   lines.push(`  blended hit rate      ${pct(denom === 0 ? 0 : read / denom)}   ${bar(denom === 0 ? 0 : read / denom)}`);
   lines.push(`  reported cost         ${formatUsd(cost)}`);
-  lines.push(`  est. saved            ${formatUsd(saved)}`);
   lines.push(`  breaks                prefix ${breaks} / system prompt ${promptBreaks} / compactions ${compactions}`);
   lines.push("");
   lines.push("sessions (newest first)");
@@ -224,7 +232,7 @@ export function renderGraph(input: {
     }
     lines.push("");
   } else {
-    lines.push("session (not a DeepSeek session, or nothing observed yet)");
+    lines.push("session (nothing observed yet)");
     lines.push("");
   }
 
@@ -239,6 +247,6 @@ export function renderGraph(input: {
     lines.push(`  ${session.sessionID}  ${bar(rate, 20)} ${pct(rate).padStart(6)}  ${session.turns} turns`);
   }
   lines.push("");
-  lines.push("legend: turns 1 is always cold (nothing cached yet); the target is >=90% from turn 2 onward.");
+  lines.push("legend: hit rate is the provider-reported cached share of input.");
   return `${lines.join("\n")}\n`;
 }

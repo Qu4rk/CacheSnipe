@@ -39,6 +39,8 @@ export type ObservedSession = {
   /** Cumulative usage per assistant message id, to recover per-update deltas. */
   usageSeen: Map<string, UsageFields>;
   turnAccumulator: UsageFields;
+  requestAt?: number | undefined;
+  usageRoute?: ModelIdentity | undefined;
   turnIndex: number;
   /** Assistant message ids whose turn already produced a history point. */
   finalized: Set<string>;
@@ -193,6 +195,8 @@ export class SessionRegistry {
     stats.history.push({
       turn: session.turnIndex,
       at: Date.now(),
+      ...(session.requestAt === undefined ? {} : { requestAt: session.requestAt }),
+      ...(session.usageRoute === undefined ? {} : { route: session.usageRoute }),
       cacheRead: usage.cacheRead,
       missInput: usage.input,
       output: usage.output,
@@ -201,6 +205,8 @@ export class SessionRegistry {
     });
     if (stats.history.length > MAX_HISTORY) stats.history.splice(0, stats.history.length - MAX_HISTORY);
     session.turnAccumulator = { ...ZERO_USAGE };
+    session.requestAt = undefined;
+    session.usageRoute = undefined;
   }
 
   markDirty(session: ObservedSession): void {

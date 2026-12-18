@@ -393,7 +393,7 @@ async function start(input: RuntimeInput, rawOptions?: PluginOptions): Promise<H
       models: options.models,
       warmup: options.warmup,
     },
-    warmupHint: options.warmup ? "run `npm run warmup -- --session <id>` after start/resume to persist prefix units" : undefined,
+    warmupHint: options.warmup ? "preview an experimental repeat-request check with `npm run warmup -- --session <id>`" : undefined,
     hooks: Object.keys(hooks),
     prunedSessions: removed,
     opencodeHooks: input.host === "v2" ? "V2 context and event subscription"

@@ -3,27 +3,20 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ModelPrice, UsageFields } from "./types.js";
 
-/**
- * Pricing.
- *
- * The upstream pi extension hardcoded a DeepSeek price table. opencode already
- * ships one: `~/.cache/opencode/models.json` carries `cost.{input,output,cache_read}`
- * per model and is refreshed by opencode itself. We read it at startup and only
- * fall back to the values verified on this machine (2026-09) if it is unreadable.
- *
- * Verified 2026-09-16 from models.json:
- *   deepseek-v4-flash  input 0.15  cache_read 0.003     ->  50x
- *   deepseek-v4-pro    input 0.435 cache_read 0.003625  -> 120x
- */
+import deepseek from "./deepseek-models.json" with { type: "json" };
 
-export const DEFAULT_MODELS_JSON = join(homedir(), ".cache", "opencode", "models.json");
+export const DEFAULT_MODELS_JSON = join(process.env["XDG_CACHE_HOME"] || join(homedir(), ".cache"), "opencode", "models.json");
+export const DEEPSEEK_PRICE_DATE = deepseek.verifiedOn;
 
-export const FALLBACK_DEEPSEEK_PRICES: Record<string, ModelPrice> = {
-  "deepseek-v4-flash": { input: 0.15, output: 0.6, cacheRead: 0.003, origin: "fallback" },
-  "deepseek-flash": { input: 0.15, output: 0.6, cacheRead: 0.003, origin: "fallback" },
-  "deepseek-v4-flash-vision-exp": { input: 0.15, output: 0.6, cacheRead: 0.003, origin: "fallback" },
-  "deepseek-v4-pro": { input: 0.435, output: 0.87, cacheRead: 0.003625, origin: "fallback" },
-};
+function directPrice(providerID: string, modelID: string): ModelPrice | undefined {
+  if (providerID !== "deepseek") return undefined;
+  const aliases: Readonly<Record<string, string>> = deepseek.aliases;
+  const canonical = Object.hasOwn(aliases, modelID) ? aliases[modelID] : modelID;
+  const models = deepseek.models;
+  if (canonical === undefined || !Object.hasOwn(models, canonical)) return undefined;
+  const quote = models[canonical as keyof typeof models];
+  return { ...quote.offPeak, peak: quote.peak, origin: "deepseek" };
+}
 
 export type PriceTable = {
   readonly origin: "models.json" | "fallback";
@@ -35,23 +28,19 @@ export type PriceTable = {
 type RawCost = { input?: unknown; output?: unknown; cache_read?: unknown };
 
 function num(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 function toPrice(cost: RawCost, origin: ModelPrice["origin"]): ModelPrice | undefined {
   const input = num(cost.input);
-  if (input === undefined) return undefined;
-  return {
-    input,
-    output: num(cost.output) ?? 0,
-    cacheRead: num(cost.cache_read) ?? 0,
-    origin,
-  };
+  const output = num(cost.output);
+  const cacheRead = num(cost.cache_read);
+  if (input === undefined || output === undefined || cacheRead === undefined) return undefined;
+  return { input, output, cacheRead, origin };
 }
 
 export function parsePriceTable(raw: unknown): PriceTable {
   const exact = new Map<string, ModelPrice>();
-  const byModel = new Map<string, ModelPrice>();
   if (raw && typeof raw === "object") {
     for (const [providerID, provider] of Object.entries(raw as Record<string, unknown>)) {
       if (!provider || typeof provider !== "object") continue;
@@ -63,7 +52,6 @@ export function parsePriceTable(raw: unknown): PriceTable {
         const price = toPrice(cost as RawCost, "models.json");
         if (!price) continue;
         exact.set(`${providerID}/${modelID}`, price);
-        if (!byModel.has(modelID)) byModel.set(modelID, price);
       }
     }
   }
@@ -71,7 +59,7 @@ export function parsePriceTable(raw: unknown): PriceTable {
   return {
     origin: "models.json",
     get(providerID, modelID) {
-      return exact.get(`${providerID}/${modelID}`) ?? byModel.get(modelID) ?? FALLBACK_DEEPSEEK_PRICES[modelID];
+      return directPrice(providerID, modelID) ?? exact.get(`${providerID}/${modelID}`);
     },
     entries() {
       return [...exact.entries()].map(([id, price]) => ({ id, price }));
@@ -82,12 +70,12 @@ export function parsePriceTable(raw: unknown): PriceTable {
 export function fallbackPriceTable(): PriceTable {
   return {
     origin: "fallback",
-    get(providerID, modelID) {
-      if (providerID === "deepseek") return FALLBACK_DEEPSEEK_PRICES[modelID];
-      return FALLBACK_DEEPSEEK_PRICES[modelID];
-    },
+    get: directPrice,
     entries() {
-      return Object.entries(FALLBACK_DEEPSEEK_PRICES).map(([id, price]) => ({ id, price }));
+      return Object.keys(deepseek.models).flatMap((id) => {
+        const price = directPrice("deepseek", id);
+        return price ? [{ id: `deepseek/${id}`, price }] : [];
+      });
     },
   };
 }
@@ -106,6 +94,20 @@ export function estimateSavings(price: ModelPrice | undefined, tokens: number): 
   const delta = price.input - price.cacheRead;
   if (delta <= 0) return 0;
   return (tokens / 1_000_000) * delta;
+}
+
+/** Gross read discount at the catalog rates. Cache write charges are separate. */
+export function savingsAt(price: ModelPrice, tokens: number, at?: number, holiday?: boolean): [number, number] {
+  const offPeak = estimateSavings(price, tokens);
+  if (!price.peak) return [offPeak, offPeak];
+  const peak = estimateSavings({ ...price.peak, origin: price.origin }, tokens);
+  if (at === undefined || !Number.isFinite(at) || at < Date.parse(DEEPSEEK_PRICE_DATE)) return [offPeak, peak];
+  const date = new Date(at);
+  const weekday = date.getUTCDay();
+  const hour = date.getUTCHours();
+  const scheduledPeak = weekday > 0 && weekday < 6 && ((hour >= 1 && hour < 4) || (hour >= 6 && hour < 10));
+  if (!scheduledPeak || holiday === true) return [offPeak, offPeak];
+  return holiday === false ? [peak, peak] : [offPeak, peak];
 }
 
 /** USD this usage would have cost with no cache reads at all. */

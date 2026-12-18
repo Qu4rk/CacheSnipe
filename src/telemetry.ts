@@ -48,11 +48,13 @@ export function readUsage(info: unknown): Usage | undefined {
     (typeof error === "string" || typeof (error as { name?: unknown }).name === "string");
   if (typeof id !== "string" || typeof sessionID !== "string") return undefined;
   const time = record(message["time"]);
+  const requestAt = time?.["created"];
   return {
     messageID: id,
     sessionID,
     modelID: typeof message["modelID"] === "string" ? message["modelID"] : "",
     providerID: typeof message["providerID"] === "string" ? message["providerID"] : "",
+    ...(typeof requestAt === "number" && Number.isFinite(requestAt) ? { requestAt } : {}),
     input: num(tokens["input"]),
     output: num(tokens["output"]),
     reasoning: num(tokens["reasoning"]),
@@ -192,6 +194,8 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
           }
 
           if (!session.turnCounted.has(usage.messageID) && !isZero(delta)) {
+            session.requestAt = usage.requestAt;
+            session.usageRoute = identity;
             // A "turn" is a message that delivered usage. A placeholder that
             // arrives all-zero first (aborted request, or an empty step) is not a
             // turn yet; if real usage arrives later it counts then, at the tail —

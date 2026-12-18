@@ -1,34 +1,21 @@
 #!/usr/bin/env node
 /**
- * warmup — opt-in explicit DeepSeek disk-cache warm-up for one session.
- *
- * Best-effort: replays the session's persisted baseline blocks (env, skills,
- * mcp, references) as the system prefix and sends the same tiny request twice.
- * Per https://api-docs.deepseek.com/guides/kv_cache, the first send persists
- * end-of-input units and the repeat verifies the hit; common-prefix detection
- * then lets the next real turn match those units as its prefix.
- *
- * The plugin never calls this from hooks (no secret handling in the hot path).
- * Run it manually after start/resume when `warmup: true`:
- *
- *   node scripts/warmup.mjs --session ses_abc123
- *   node scripts/warmup.mjs                            # most-recent session
- *   node scripts/warmup.mjs --session ses_abc123 --dry-run
- *   node scripts/warmup.mjs --session ses_abc123 --model deepseek-v4-flash --settle 4000
- *
- * Credential: $DEEPSEEK_API_KEY, else the `deepseek` entry in opencode's auth.json.
+ * Experimental, billable DeepSeek repeat-request check. It sends retained
+ * strict-mode prompt blocks twice and reports provider reuse on the repeat.
+ * Run with --dry-run to inspect the chosen route, or --send to make the requests.
+ * Options: --session ID, --stats-dir PATH, --settle MILLISECONDS.
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import catalog from "../src/deepseek-models.json" with { type: "json" };
 
 const AUTH_PATH = join(homedir(), ".local", "share", "opencode", "auth.json");
 const DEFAULT_STATS = join(homedir(), ".local", "share", "opencode", "deepseek-cache");
-const DEFAULT_MODEL = "deepseek-v4-flash";
 const DEFAULT_BASE = "https://api.deepseek.com";
 
 function parseArgs(argv) {
-  const opts = { session: undefined, model: DEFAULT_MODEL, base: DEFAULT_BASE, statsDir: DEFAULT_STATS, settle: 4000, dryRun: false };
+  const opts = { session: undefined, model: undefined, statsDir: DEFAULT_STATS, settle: 4000, dryRun: false, send: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = () => {
@@ -39,13 +26,14 @@ function parseArgs(argv) {
     };
     if (arg === "--session" || arg === "-s") opts.session = next();
     else if (arg === "--model" || arg === "-m") opts.model = next();
-    else if (arg === "--base") opts.base = next();
     else if (arg === "--stats-dir") opts.statsDir = next();
     else if (arg === "--settle") opts.settle = Number(next());
+    else if (arg === "--send") opts.send = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else throw new Error(`unknown flag: ${arg}`);
   }
+  if (!Number.isFinite(opts.settle) || opts.settle < 0 || opts.settle > 60_000) throw new Error("--settle must be 0–60000 ms");
   if (!opts.help && !opts.session) {
     const latest = latestSession(opts.statsDir);
     if (!latest) throw new Error(`no sessions in ${opts.statsDir}/sessions — send one real turn first`);
@@ -66,6 +54,7 @@ function loadKey() {
 }
 
 function loadSession(statsDir, sessionID) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionID)) throw new Error("Invalid session ID");
   const file = join(statsDir, "sessions", `${sessionID}.json`);
   return JSON.parse(readFileSync(file, "utf8"));
 }
@@ -93,27 +82,26 @@ export function latestSession(statsDir) {
 }
 
 function buildPrefix(session) {
-  const blocks = session?.baselineBlocks ?? session?.frozenBlocks ?? {};
+  const blocks = session?.frozenBlocks ?? {};
   const order = ["env", "skills", "mcp", "references"];
   const parts = [];
   for (const name of order) {
     if (typeof blocks[name] === "string" && blocks[name].length > 0) parts.push(blocks[name]);
   }
-  const date = typeof session?.frozenDate === "string" && session.frozenDate ? `\nSession-start date (frozen): ${session.frozenDate}` : "";
-  const cwd = session?.frozenCwd ? `\nSession-start cwd (frozen): ${session.frozenCwd.working} / ${session.frozenCwd.root}` : "";
-  const prefix = [...parts, date, cwd].filter(Boolean).join("\n----\n");
+  const prefix = parts.join("\n----\n");
   return prefix.length > 0 ? prefix : undefined;
 }
 
-async function callOnce({ base, key, model, messages }) {
-  const response = await fetch(`${base}/chat/completions`, {
+async function callOnce({ key, model, messages }) {
+  const response = await fetch(`${DEFAULT_BASE}/chat/completions`, {
     method: "POST",
+    redirect: "error",
     headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model, messages, temperature: 0, max_tokens: 8, stream: false }),
+    body: JSON.stringify({ model, messages, temperature: 0, max_tokens: 8, stream: false, thinking: { type: "disabled" } }),
     signal: AbortSignal.timeout(120000),
   });
   const text = await response.text();
-  if (!response.ok) throw new Error(`HTTP ${response.status} — ${text.replace(/\s+/g, " ").slice(0, 200)}`);
+  if (!response.ok) throw new Error(`DeepSeek returned HTTP ${response.status}`);
   const body = JSON.parse(text);
   const usage = body.usage ?? {};
   const hit = usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
@@ -130,9 +118,14 @@ async function main() {
     return;
   }
   const session = loadSession(opts.statsDir, opts.session);
+  if (session.providerID !== "deepseek") throw new Error("Warm-up requires a direct DeepSeek session");
+  const canonical = (id) => Object.hasOwn(catalog.aliases, id) ? catalog.aliases[id] : id;
+  const model = canonical(session.modelID);
+  if (!Object.hasOwn(catalog.models, model)) throw new Error("The recorded DeepSeek model is unsupported");
+  if (opts.model !== undefined && canonical(opts.model) !== model) throw new Error("--model must match the session model");
   const prefix = buildPrefix(session);
   if (!prefix) {
-    console.error(`no baseline blocks for session ${opts.session} — send one real turn first`);
+    console.error(`no retained strict-mode blocks for session ${opts.session}`);
     process.exitCode = 1;
     return;
   }
@@ -140,19 +133,19 @@ async function main() {
     { role: "system", content: prefix },
     { role: "user", content: "CacheSnipe warmup ping. Reply with exactly: warm" },
   ];
-  if (opts.dryRun) {
-    console.log(`dry-run: would send 2 pings for ${opts.session} (system ${prefix.length} chars)`);
+  if (!opts.send || opts.dryRun) {
+    console.log(`dry-run: would send 2 billable pings for ${opts.session} using ${model} (system ${prefix.length} chars). Use --send to run.`);
     return;
   }
   const key = loadKey();
-  console.log(`warmup ${opts.session} model=${opts.model} system=${prefix.length} chars`);
-  const first = await callOnce({ base: opts.base, key, model: opts.model, messages });
+  console.log(`warmup ${opts.session} model=${model} system=${prefix.length} chars`);
+  const first = await callOnce({ key, model, messages });
   console.log(`  ping1 prompt=${first.promptTokens} hit=${first.hit} miss=${first.miss}`);
   await sleep(opts.settle);
-  const second = await callOnce({ base: opts.base, key, model: opts.model, messages });
+  const second = await callOnce({ key, model, messages });
   console.log(`  ping2 prompt=${second.promptTokens} hit=${second.hit} miss=${second.miss}`);
   const ratio = second.promptTokens > 0 ? ((second.hit / second.promptTokens) * 100).toFixed(1) : "n/a";
-  console.log(`  warm verify: ${ratio}% hit on repeat ping`);
+  console.log(`  repeat ping: ${ratio === "n/a" ? ratio : ratio + "%"} cached input. Reuse on the next OpenCode request remains unverified.`);
 }
 
 main().catch((error) => {

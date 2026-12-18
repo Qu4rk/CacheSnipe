@@ -14,7 +14,8 @@ export type ModelPrice = {
   input: number;
   output: number;
   cacheRead: number;
-  origin: "models.json" | "fallback";
+  peak?: { input: number; output: number; cacheRead: number };
+  origin: "models.json" | "fallback" | "deepseek";
 };
 
 /** Token accounting for a single assistant message (cumulative across its steps). */
@@ -23,6 +24,7 @@ export type Usage = {
   sessionID: string;
   modelID: string;
   providerID: string;
+  requestAt?: number;
   input: number;
   output: number;
   reasoning: number;
@@ -36,7 +38,7 @@ export type Usage = {
 
 export type UsageFields = Omit<
   Usage,
-  "messageID" | "sessionID" | "modelID" | "providerID" | "completed" | "errored"
+  "messageID" | "sessionID" | "modelID" | "providerID" | "requestAt" | "completed" | "errored"
 >;
 
 export const ZERO_USAGE: UsageFields = {
@@ -59,6 +61,8 @@ export const MAX_HISTORY_POINTS = 200;
 export type TurnPoint = {
   turn: number;
   at: number;
+  requestAt?: number;
+  route?: ModelIdentity;
   cacheRead: number;
   missInput: number;
   output: number;
