@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": "./dist/src/plugin.js",
+    "./server": "./dist/src/plugin.js"
+  },
   "description": "OpenCode plugin that keeps the DeepSeek prompt prefix byte-identical so every turn after the first bills at cache-hit price.",
   "license": "MIT",
   "author": "Elias Liasides <eliasliasides@users.noreply.github.com>",
@@ -23,11 +27,13 @@
     "probe": "node scripts/cache-probe.mjs",
     "warmup": "node scripts/warmup.mjs",
     "wirecheck": "npm run build && node scripts/wire-check.mjs",
+    "wirecheck:v2": "npm run build && node scripts/wire-check-v2.mjs",
     "patch-config": "node scripts/patch-config.mjs",
     "install-plugin": "./install.sh --yes"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.31",
+    "@opencode/plugin": "2.5.1",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
   }

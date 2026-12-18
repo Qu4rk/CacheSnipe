@@ -17,6 +17,7 @@ export type ObservedSession = {
   sessionID: string;
   directory: string;
   active: boolean;
+  requestModel?: ModelIdentity | undefined;
   stats: SessionStats | undefined;
   /** Session-start date, reused across resumes so the cache chain survives. */
   frozenDate: string;

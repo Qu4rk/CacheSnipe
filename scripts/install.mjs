@@ -11,7 +11,7 @@ import { preparePluginInstall } from "./patch-config.mjs";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const defaultStats = join(homedir(), ".local", "share", "opencode", "deepseek-cache");
 const entryPath = join("dist", "src", "plugin.js");
-const pluginSpec = pathToFileURL(join(repo, entryPath)).href;
+const pluginSpec = pathToFileURL(resolve(repo)).href;
 const commands = ["cache-stats.md", "cache-graph.md", "cache-reset.md", "cache-warm.md"];
 
 function readTarget(path) {
@@ -87,7 +87,7 @@ async function install() {
     if (values[flag] === "") throw new Error(`--${flag} requires a nonempty path`);
   }
   const configDir = resolve(values["config-dir"] ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode"));
-  const previousPaths = [...(values["replace-plugin-path"] ?? [])];
+  const previousPaths = [join(repo, entryPath), ...(values["replace-plugin-path"] ?? [])];
   if (basename(resolve(repo)) === "CacheSnipe") previousPaths.push(join(repo, "..", "Cache-Hitter", entryPath));
   const previousSpecs = previousPaths.flatMap((path) => {
     const absolute = resolve(path);

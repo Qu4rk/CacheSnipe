@@ -17,6 +17,7 @@ import {
   scanBlocks,
 } from "../src/freeze.js";
 import { resolveOptions } from "../src/plugin.js";
+import { createCompactingHook } from "../src/compaction.js";
 import { createSystemTransform } from "../src/freeze.js";
 import { systemPrompt, tempContext } from "../src/testkit.js";
 
@@ -67,7 +68,7 @@ test("pure helpers: date line parsing, normalization and diffs", () => {
 test("L0: freezes the date on first sight and rewrites drift on later days", async () => {
   const ctx = tempContext();
   try {
-    const run = harness(ctx);
+    const run = harness(ctx, resolveOptions({ mode: "strict" }));
     const first = await run({ sessionID: "ses_a" }, systemPrompt({ date: "Wed Sep 16 2026" }));
     assert.ok(first[0]?.includes("Today's date: Wed Sep 16 2026"));
 
@@ -86,14 +87,14 @@ test("L0: freezes the date on first sight and rewrites drift on later days", asy
 test("L0: a resumed session reuses the persisted frozen date instead of re-busting", async () => {
   const first = tempContext();
   try {
-    const run = harness(first);
+    const run = harness(first, resolveOptions({ mode: "strict" }));
     await run({ sessionID: "ses_resume" }, systemPrompt({ date: "Wed Sep 16 2026" }));
     first.store.flushAll();
     assert.equal(statsOf(first, "ses_resume").frozenDate, "Wed Sep 16 2026");
 
     // New process: a second plugin instance over the same stats dir.
     const second = tempContext("cachesnipe", first.dir);
-    const runAgain = harness(second);
+    const runAgain = harness(second, resolveOptions({ mode: "strict" }));
     const after = await runAgain({ sessionID: "ses_resume" }, systemPrompt({ date: "Fri Sep 18 2026" }));
     assert.ok(after[0]?.includes("Wed Sep 16 2026"), "resumed session must keep the original frozen date");
   } finally {
@@ -123,10 +124,9 @@ test("L0b: skills drift is counted once and attributed to the skills block", asy
   }
 });
 
-test("L0b: drift names the first differing line even without strictFreeze", async () => {
+test("L0b: safe mode attributes drift by block without retaining text", async () => {
   const ctx = tempContext();
   try {
-    // No strictFreeze: the baseline text is held in memory rather than persisted.
     const run = harness(ctx);
     await run({ sessionID: "ses_line" }, systemPrompt({ date: "Wed Sep 16 2026", skills: ["quarkloop"] }));
     await run(
@@ -139,8 +139,8 @@ test("L0b: drift names the first differing line even without strictFreeze", asyn
     assert.ok(note, "the note must name the skills block");
     assert.match(
       note,
-      /line \d+: ".*" -> ".*"/,
-      `attribution must locate the first differing line, not just the block: ${note}`,
+      /system prompt changed: skills/,
+      `attribute the changed block: ${note}`,
     );
     assert.equal(stats.frozenBlocks, undefined, "baseline text stays out of the record unless strictFreeze is on");
   } finally {
@@ -148,16 +148,14 @@ test("L0b: drift names the first differing line even without strictFreeze", asyn
   }
 });
 
-test("L0b: a restart mid-session still locates the drift by line", async () => {
+test("L0b: a restart preserves hash-based drift attribution", async () => {
   const first = tempContext();
   try {
     const run = harness(first);
     await run({ sessionID: "ses_restart" }, systemPrompt({ date: "Wed Sep 16 2026", skills: ["quarkloop"] }));
     first.store.flushAll();
 
-    // New process (app restarted), same session and stats dir. This is the case that
-    // cost 23,424 tokens of re-sent prefix on 2026-09-16: the baseline hashes are
-    // restored, so drift is detected, but the text needed to locate it was not kept.
+    // A second instance can attribute drift using the persisted hashes alone.
     const second = tempContext("cachesnipe", first.dir);
     try {
       const afterRestart = harness(second);
@@ -171,8 +169,8 @@ test("L0b: a restart mid-session still locates the drift by line", async () => {
       assert.ok(note, "the drift must be named after a restart too");
       assert.match(
         note,
-        /line \d+: ".*" -> ".*"/,
-        `a restart must not degrade attribution to a block name: ${note}`,
+        /system prompt changed: skills/,
+        `attribute the changed block after a restart: ${note}`,
       );
     } finally {
       second.cleanup();
@@ -299,7 +297,7 @@ test("block hashes isolate the date from the rest of the env block", () => {
 test("L0c: freezes cwd on first sight and rewrites drift without a break", async () => {
   const ctx = tempContext();
   try {
-    const run = harness(ctx);
+    const run = harness(ctx, resolveOptions({ mode: "strict" }));
     const first = await run({ sessionID: "ses_cwd" }, systemPrompt({ date: "Wed Sep 16 2026", cwd: "/tmp/project" }));
     assert.ok(first[0]?.includes("Working directory: /tmp/project"));
 
@@ -318,12 +316,12 @@ test("L0c: freezes cwd on first sight and rewrites drift without a break", async
 test("L0c: a resumed session reuses the persisted frozen cwd", async () => {
   const first = tempContext();
   try {
-    const run = harness(first);
+    const run = harness(first, resolveOptions({ mode: "strict" }));
     await run({ sessionID: "ses_cwd_resume" }, systemPrompt({ date: "Wed Sep 16 2026", cwd: "/tmp/project" }));
     first.store.flushAll();
 
     const second = tempContext("cachesnipe", first.dir);
-    const runAgain = harness(second);
+    const runAgain = harness(second, resolveOptions({ mode: "strict" }));
     const after = await runAgain(
       { sessionID: "ses_cwd_resume" },
       systemPrompt({ date: "Wed Sep 16 2026", cwd: "/tmp/other" }),
@@ -387,7 +385,7 @@ test("L0c: reordered skills collapse to identical bytes with no break", async ()
 test("warmup hint: a stale resumed session suggests /cache-warm when warmup is on", async () => {
   const ctx = tempContext();
   try {
-    const run = harness(ctx, resolveOptions({ warmup: true }));
+    const run = harness(ctx, resolveOptions({ mode: "strict", warmup: true }));
     await run({ sessionID: "ses_stale" }, systemPrompt({ date: "Wed Sep 16 2026" }));
     const observed = ctx.registry.peek("ses_stale");
     assert.ok(observed?.stats);
@@ -409,6 +407,54 @@ test("warmup hint: a stale resumed session suggests /cache-warm when warmup is o
     } finally {
       off.cleanup();
     }
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("safe and observe preserve live context and persist fingerprints only", async () => {
+  for (const mode of ["safe", "observe"]) {
+    const ctx = tempContext();
+    try {
+      // Explicit mode wins over a legacy strictFreeze preference.
+      const run = harness(ctx, resolveOptions({ mode, strictFreeze: true }));
+      const id = `ses_${mode}`;
+      await run({ sessionID: id }, systemPrompt({ date: "Wed Sep 16 2026", cwd: "/tmp/old", skills: ["alpha"] }));
+      const next = systemPrompt({ date: "Thu Sep 17 2026", cwd: "/tmp/new", skills: ["alpha", "sensitive-marker"] });
+      const before = [...next];
+      await run({ sessionID: id }, next);
+      assert.deepEqual(next, before);
+      const stats = statsOf(ctx, id);
+      assert.equal(stats.systemPromptBreaks, 1);
+      assert.equal(stats.baselineBlocks, undefined);
+      assert.equal(stats.frozenBlocks, undefined);
+      assert.ok(!JSON.stringify(stats).includes("sensitive-marker"));
+    } finally {
+      ctx.cleanup();
+    }
+  }
+});
+
+test("an invalid explicit mode cannot enable legacy strict replay", () => {
+  assert.equal(resolveOptions({ mode: "observe ", strictFreeze: true }).mode, "safe");
+  assert.equal(resolveOptions({ strictFreeze: true }).mode, "strict");
+});
+
+test("strict compaction leaves the prompt alone after a switch to an unsupported route", async () => {
+  const ctx = tempContext();
+  try {
+    const options = resolveOptions({ mode: "strict", compactionPrompt: "replace" });
+    const run = harness(ctx, options);
+    const compact = createCompactingHook({ registry: ctx.registry, logger: ctx.logger, options, getConfig: () => undefined });
+    const sessionID = "ses_compact_switch";
+    await run({ sessionID }, systemPrompt({ date: "Fri Dec 18 2026" }));
+    const supported = { prompt: "original", context: [] };
+    await compact({ sessionID }, supported);
+    assert.notEqual(supported.prompt, "original");
+    await run({ sessionID, providerID: "anthropic", modelID: "claude" }, []);
+    const unsupported = { prompt: "original", context: [] };
+    await compact({ sessionID }, unsupported);
+    assert.deepEqual(unsupported, { prompt: "original", context: [] });
   } finally {
     ctx.cleanup();
   }

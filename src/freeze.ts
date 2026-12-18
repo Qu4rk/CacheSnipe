@@ -158,6 +158,21 @@ export function canonicalizeSystem(system: string[]): number {
   return changed;
 }
 
+export function stabilizeGeneratedSkills(system: string[]): void {
+  const header = "Skills provide specialized instructions and workflows for specific tasks.\n"
+    + "Use the skill tool to load a skill when a task matches its description.\n";
+  for (const [index, text] of system.entries()) {
+    if (!text.startsWith(header)) continue;
+    const list = text.slice(header.length).match(/^<available_skills>\s*([\s\S]*?)\s*<\/available_skills>\s*$/);
+    if (!list?.[1]) continue;
+    const entries = [...list[1].matchAll(/<skill>\s*<name>([\w.-]+)<\/name>\s*<description>[^<>]*<\/description>\s*<location>[^<>]+<\/location>\s*<\/skill>/g)];
+    if (entries.length < 2 || new Set(entries.map((entry) => entry[1])).size !== entries.length) continue;
+    if (list[1].replace(/<skill>[\s\S]*?<\/skill>/g, "").trim() !== "") continue;
+    if (list[1].match(/<skill>/g)?.length !== entries.length) continue;
+    system[index] = canonicalizeSkillsBlock(text);
+  }
+}
+
 export function scanBlocks(system: readonly string[]): BlockHit[] {
   const hits: BlockHit[] = [];
   const claimed = new Set<number>();
@@ -243,16 +258,15 @@ export function createSystemTransform(deps: FreezeDeps): NonNullable<Hooks["expe
 
   return async (input, output): Promise<void> => {
     const system = output.system;
-    if (!Array.isArray(system) || system.length === 0) return;
-
     const identity = modelIdentity(input.model);
-    if (!isDeepseekModel(identity, options)) return;
-
     const sessionID = input.sessionID;
     if (!sessionID) {
       logger.debug("system transform without session id", { model: describeModel(identity) });
       return;
     }
+    const previous = registry.peek(sessionID);
+    if (previous) previous.requestModel = identity;
+    if (!Array.isArray(system) || system.length === 0 || !isDeepseekModel(identity, options)) return;
 
     const hits = scanBlocks(system);
     const envHit = hits.find((hit) => hit.name === "env");
@@ -265,7 +279,23 @@ export function createSystemTransform(deps: FreezeDeps): NonNullable<Hooks["expe
     }
 
     const session = registry.observe(sessionID);
+    session.requestModel = identity;
     registry.activate(session, identity);
+
+    if (options.mode !== "strict") {
+      if (options.mode === "safe") stabilizeGeneratedSkills(system);
+      const next = hashBlocks(scanBlocks(system), observedDate);
+      const promptHash = hashText(JSON.stringify(system));
+      if (session.promptHash && session.promptHash !== promptHash && session.stats) {
+        const changed = changedBlocks(session.blocks, next);
+        session.stats.systemPromptBreaks += 1;
+        registry.note(session, `system prompt changed: ${changed.join(", ") || "other system content"}`);
+      }
+      session.blocks = next;
+      session.promptHash = promptHash;
+      registry.markDirty(session);
+      return;
+    }
 
     // Stale-resume hint (warmup:true only): the disk cache is best-effort and
     // expires in hours, so a session idle that long is likely evicted. Surfacing

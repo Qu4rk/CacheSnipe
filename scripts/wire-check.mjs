@@ -157,41 +157,40 @@ async function main() {
   }));
 
   // -------------------------------------------------------------- act: L0 freeze
-  section("date freeze (criterion 6)");
+  section("safe mode preserves the current date");
   const first = [promptWithDate("Mon Sep 14 2026")];
   await transform({ model: deepseekModel, sessionID: session }, { system: first });
   check("first turn keeps the observed date", first[0].includes("Today's date: Mon Sep 14 2026"));
   const second = [promptWithDate("Tue Sep 15 2026")];
   await transform({ model: deepseekModel, sessionID: session }, { system: second });
   check(
-    "a drifted date is rewritten back to the frozen one",
-    second[0].includes("Today's date: Mon Sep 14 2026") && !second[0].includes("Sep 15"),
-    "the midnight-rollover fix",
+    "a change of date is preserved",
+    second[0].includes("Today's date: Tue Sep 15 2026"),
   );
-  checkAfter("the frozen date is persisted for a future resume", () => {
+  checkAfter("safe mode retains no frozen date", () => {
     const stats = readJson(join(statsDir, "sessions", `${session}.json`));
-    return { ok: stats?.frozenDate === "Mon Sep 14 2026", detail: `frozenDate=${stats?.frozenDate}` };
+    return { ok: stats?.frozenDate === "", detail: `frozenDate=${stats?.frozenDate}` };
   });
 
   // ---------------------------------------------------------- act: L0b block drift
   section("block drift is attributed (L0b)");
-  // A block present from the session's first prompt can be diffed line by line.
+  // Record a fingerprint for the skills block.
   await transform({ model: deepseekModel, sessionID: skillsSession }, { system: [promptWithDate("Mon Sep 14 2026"), withSkills(["commit"])] });
   await transform({ model: deepseekModel, sessionID: skillsSession }, { system: [promptWithDate("Mon Sep 14 2026"), withSkills(["commit", "deploy"])] });
-  checkAfter("a changed skills block is named, with the first differing line", () => {
+  checkAfter("a changed skills block is named without prompt text", () => {
     const stats = readJson(join(statsDir, "sessions", `${skillsSession}.json`));
-    const note = (stats?.notes ?? []).find((entry) => String(entry).includes("prompt break")) ?? "";
+    const note = (stats?.notes ?? []).findLast((entry) => String(entry).includes("system prompt changed")) ?? "";
     return {
-      ok: stats?.systemPromptBreaks === 1 && /skills .*line \d+: ".*" -> ".*"/.test(note),
+      ok: stats?.systemPromptBreaks === 1 && note === "system prompt changed: skills" && !stats.baselineBlocks,
       detail: note || "no prompt-break note recorded",
     };
   });
   // A block that appears mid-session has no baseline text to compare against.
   await transform({ model: deepseekModel, sessionID: session }, { system: [promptWithDate("Mon Sep 14 2026"), withSkills(["commit"])] });
-  checkAfter("a block appearing mid-session is named and flagged as un-locatable", () => {
+  checkAfter("a block appearing mid-session is named", () => {
     const stats = readJson(join(statsDir, "sessions", `${session}.json`));
-    const note = (stats?.notes ?? []).find((entry) => String(entry).includes("prompt break")) ?? "";
-    return { ok: stats?.systemPromptBreaks === 1 && note.includes("no baseline text"), detail: note };
+    const note = (stats?.notes ?? []).findLast((entry) => String(entry).includes("system prompt changed")) ?? "";
+    return { ok: stats?.systemPromptBreaks === 2 && note.includes("skills"), detail: note };
   });
 
   // ------------------------------------------------------------ act: L2 guard

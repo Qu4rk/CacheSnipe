@@ -1,5 +1,6 @@
 import type { Hooks } from "@opencode-ai/plugin";
 import type { Logger } from "./log.js";
+import { isDeepseekModel } from "./models.js";
 import type { SessionRegistry } from "./registry.js";
 import type { ConfigSnapshot } from "./render.js";
 import type { ResolvedOptions } from "./types.js";
@@ -86,9 +87,10 @@ export function createCompactingHook(deps: CompactionDeps): NonNullable<Hooks["e
       pruneWarning: prune !== false ? "prune is enabled: it rewrites old tool outputs and breaks the prefix" : undefined,
     });
 
-    if (options.compactionPrompt === "replace") {
+    const canChangePrompt = isDeepseekModel(session.requestModel, options);
+    if (canChangePrompt && options.compactionPrompt === "replace") {
       output.prompt = COMPACTION_PROMPT;
-    } else if (options.compactionPrompt === "context") {
+    } else if (canChangePrompt && options.compactionPrompt === "context") {
       output.context.push(COMPACTION_CONTEXT);
     }
 

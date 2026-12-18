@@ -4,11 +4,11 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripJsonc } from "./patch-config.mjs";
 
 const installer = fileURLToPath(new URL("../install.sh", import.meta.url));
-const spec = new URL("../dist/src/plugin.js", import.meta.url).href;
+const spec = pathToFileURL(fileURLToPath(new URL("../", import.meta.url)).replace(/\/$/, "")).href;
 const oldSpec = new URL("../../Cache-Hitter/dist/src/plugin.js", import.meta.url).href;
 
 function fixture(t) {
@@ -59,7 +59,11 @@ test("installer migrates both config files and renders commands for a custom sta
   for (const file of configs) {
     const actual = JSON.parse(stripJsonc(readFileSync(file, "utf8")));
     const oldOptions = initial.plugin[1][1];
-    assert.deepEqual(actual, { ...initial, plugin: ["foreign-plugin", [spec, { ...oldOptions, strictFreeze: false, mode: "safe", statsDir }]] });
+    const options = { ...oldOptions, strictFreeze: false, mode: "safe", statsDir };
+    assert.deepEqual(actual, {
+      ...initial,
+      plugin: ["foreign-plugin", [spec, options]],
+    });
     assert.equal(statSync(file).mode & 0o777, 0o600);
   }
   assert.match(readFileSync(configs[1], "utf8"), /keep this comment/);

@@ -130,6 +130,7 @@ export type ChainPoint = {
 /** Normalized plugin options, accepted as the second element of the config plugin entry. */
 export type ResolvedOptions = {
   enabled: boolean;
+  mode: "observe" | "safe" | "strict";
   /** Extra provider prefixes that should activate the plugin (empty = auto-detect DeepSeek). */
   providers: string[];
   /** Extra model id fragments that should activate the plugin. */

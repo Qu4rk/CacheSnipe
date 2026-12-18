@@ -199,9 +199,8 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
             stats.turns += 1;
             session.turnIndex = stats.turns;
             session.turnCounted.add(usage.messageID);
-            if (stats.turns === 1) {
-              logger.info("first turn of session is cold by definition", { sessionID: session.sessionID });
-              registry.note(session, "turn 1 cold start (nothing to cache yet)");
+            if (stats.turns === 1 && usage.completed && usage.cacheRead === 0 && usage.input > 0) {
+              registry.note(session, "turn 1 cold start (provider reported zero cache reads)");
             }
           }
           stats.cacheRead += delta.cacheRead;

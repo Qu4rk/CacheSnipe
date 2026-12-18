@@ -8,6 +8,7 @@ import { createMessagesTransform } from "./guard.js";
 import { createLogger, type Logger, type LogSink } from "./log.js";
 import { SessionRegistry } from "./registry.js";
 import type { ConfigSnapshot } from "./render.js";
+import { createV2Setup } from "./opencode-v2.js";
 import { StatsStore } from "./store.js";
 import { createEventHandler } from "./telemetry.js";
 import type { Verdict } from "./types.js";
@@ -42,15 +43,16 @@ export const OPTIONAL_HOOKS = [
 
 const DEFAULT_OPTIONS: ResolvedOptions = {
   enabled: true,
+  mode: "safe",
   providers: [],
   models: [],
   statsDir: DEFAULT_STATS_DIR,
   retentionDays: 30,
   strictFreeze: false,
-  compactionPrompt: "context",
+  compactionPrompt: "off",
   notifications: false,
   sessionTitle: false,
-  warmup: true,
+  warmup: false,
 };
 
 function describeError(error: unknown): string {
@@ -70,9 +72,14 @@ function stringList(value: unknown): string[] {
 
 export function resolveOptions(raw?: PluginOptions): ResolvedOptions {
   const input = (raw ?? {}) as Record<string, unknown>;
-  const mode = input["compactionPrompt"];
+  const explicit = input["mode"];
+  const mode = explicit === "observe" || explicit === "safe" || explicit === "strict"
+    ? explicit
+    : !Object.hasOwn(input, "mode") && input["strictFreeze"] === true ? "strict" : DEFAULT_OPTIONS.mode;
+  const compaction = input["compactionPrompt"];
   return {
     enabled: bool(input["enabled"], DEFAULT_OPTIONS.enabled),
+    mode,
     providers: stringList(input["providers"]),
     models: stringList(input["models"]),
     statsDir: typeof input["statsDir"] === "string" && input["statsDir"] ? input["statsDir"] : DEFAULT_OPTIONS.statsDir,
@@ -80,15 +87,18 @@ export function resolveOptions(raw?: PluginOptions): ResolvedOptions {
       typeof input["retentionDays"] === "number" && input["retentionDays"] > 0
         ? input["retentionDays"]
         : DEFAULT_OPTIONS.retentionDays,
-    strictFreeze: bool(input["strictFreeze"], DEFAULT_OPTIONS.strictFreeze),
-    compactionPrompt: mode === "replace" || mode === "off" || mode === "context" ? mode : DEFAULT_OPTIONS.compactionPrompt,
+    strictFreeze: mode === "strict",
+    compactionPrompt: mode === "strict" && (compaction === "replace" || compaction === "context")
+      ? compaction : DEFAULT_OPTIONS.compactionPrompt,
     notifications: bool(input["notifications"], DEFAULT_OPTIONS.notifications),
     sessionTitle: bool(input["sessionTitle"], DEFAULT_OPTIONS.sessionTitle),
-    warmup: bool(input["warmup"], DEFAULT_OPTIONS.warmup),
+    warmup: mode === "strict" && bool(input["warmup"], DEFAULT_OPTIONS.warmup),
   };
 }
 
-function makeSink(input: PluginInput): LogSink | undefined {
+type RuntimeInput = Pick<PluginInput, "directory" | "worktree"> & { client: object; host?: "v2" };
+
+function makeSink(input: RuntimeInput): LogSink | undefined {
   const app = (input.client as unknown as { app?: { log?: (options: unknown) => unknown } }).app;
   if (!app || typeof app.log !== "function") return undefined;
   const log = app.log.bind(app);
@@ -168,7 +178,7 @@ export function captureConfig(cfg: Config, options: ResolvedOptions, logger: Log
   return snapshot;
 }
 
-export const server: Plugin = async (input: PluginInput, rawOptions?: PluginOptions): Promise<Hooks> => {
+async function start(input: RuntimeInput, rawOptions?: PluginOptions): Promise<Hooks> {
   const options = resolveOptions(rawOptions);
   const logger = createLogger({ dir: options.statsDir, sink: makeSink(input) });
 
@@ -239,7 +249,7 @@ export const server: Plugin = async (input: PluginInput, rawOptions?: PluginOpti
    * 2026-09-16 — the hooks fired a minute later.
    */
   const scheduleHookDiagnostics = (): void => {
-    if (!fired.request || diagnosticsTimer || diagnosticsVerdict !== undefined) return;
+    if (input.host === "v2" || !fired.request || diagnosticsTimer || diagnosticsVerdict !== undefined) return;
     const timer = setTimeout(() => {
       diagnosticsTimer = undefined;
       if (diagnosticsVerdict !== undefined) return;
@@ -358,6 +368,7 @@ export const server: Plugin = async (input: PluginInput, rawOptions?: PluginOpti
     }, logger),
 
     "dispose": async () => {
+      if (diagnosticsTimer) clearTimeout(diagnosticsTimer);
       registry.flush();
       store.flushAll();
       store.writeDerived();
@@ -385,11 +396,14 @@ export const server: Plugin = async (input: PluginInput, rawOptions?: PluginOpti
     warmupHint: options.warmup ? "run `npm run warmup -- --session <id>` after start/resume to persist prefix units" : undefined,
     hooks: Object.keys(hooks),
     prunedSessions: removed,
-    opencodeHooks:
-      "L1 telemetry needs only `event`; L0/L0b/L0c/L2/L3 need the experimental.chat.* hooks",
+    opencodeHooks: input.host === "v2" ? "V2 context and event subscription"
+      : "L1 telemetry needs only `event`; L0/L0b/L0c/L2/L3 need the experimental.chat.* hooks",
   });
 
   return hooks;
-};
+}
 
-export default { id: PLUGIN_ID, server };
+export const server: Plugin = start;
+export const setup = createV2Setup(start, (options) => resolveOptions(options).statsDir);
+
+export default { id: PLUGIN_ID, server, setup };
