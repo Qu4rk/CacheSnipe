@@ -81,7 +81,8 @@ async function install() {
     console.log("                    [--safe | --strict-freeze] [--replace-plugin-path FILE] [--no-commands]");
     return;
   }
-  if (Number(process.versions.node.split(".")[0]) < 22) throw new Error("Node.js 22 or newer is required");
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) throw new Error("Node.js 22.13 or newer is required");
   if (values.safe && values["strict-freeze"]) throw new Error("Choose --safe or --strict-freeze");
   for (const flag of ["config-dir", "stats-dir"]) {
     if (values[flag] === "") throw new Error(`--${flag} requires a nonempty path`);

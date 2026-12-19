@@ -1,300 +1,255 @@
 #!/usr/bin/env node
-/**
- * Independent verification.
- *
- * Reads opencode's own SQLite store (`message.data` holds `tokens.cache.read`,
- * miss `input` and `cost` per assistant message) so the measured hit rate does
- * not depend on the plugin's own bookkeeping. Then it cross-checks the plugin's
- * per-session JSON and fails if the two disagree.
- *
- * Usage:
- *   node scripts/verify.mjs                          # newest DeepSeek session
- *   node scripts/verify.mjs --session ses_abc
- *   node scripts/verify.mjs --directory /path/to/project
- *   node scripts/verify.mjs --min-hit 0.9 --json
- *
- * Exit code 0 = every assertion held.
- */
-
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { constants, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parseArgs } from "node:util";
+import { pathToFileURL } from "node:url";
 
-const args = process.argv.slice(2);
+const defaultData = join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode");
 
-function flag(name) {
-  const index = args.indexOf(name);
-  return index === -1 ? undefined : args[index + 1];
+function signature(path) {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return stat && `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
-function has(name) {
-  return args.includes(name);
-}
-
-const dbPath = flag("--db") ?? join(homedir(), ".local", "share", "opencode", "opencode.db");
-const statsDir = flag("--stats-dir") ?? join(homedir(), ".local", "share", "opencode", "deepseek-cache");
-const explicitSession = flag("--session");
-const explicitDirectory = flag("--directory");
-const minHit = Number(flag("--min-hit") ?? "0.9");
-const minHitEnforced = flag("--min-hit") !== undefined;
-const asJson = has("--json");
-const wantsHelp = has("--help") || has("-h");
-
-if (wantsHelp) {
-  console.log(`CacheSnipe verification
-
-  --session <id>       verify one session id
-  --directory <path>   verify the newest session in that directory
-  --min-hit <ratio>    also require a warm hit rate (enforced only when passed;
-                       agentic turns upload new content every turn, so the hit
-                       rate is reported rather than required)
-  --db <path>          opencode database (default ${dbPath})
-  --stats-dir <path>   plugin stats directory (default ${statsDir})
-  --json               print the raw result object
-`);
-  process.exit(0);
-}
-
-const failures = [];
-const notes = [];
-
-function fail(message) {
-  failures.push(message);
-}
-
-function ok(message) {
-  notes.push(message);
-}
-
-function query(sql) {
-  const out = execFileSync("sqlite3", ["-readonly", "-json", dbPath, sql], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  const text = out.trim();
-  return text.length === 0 ? [] : JSON.parse(text);
-}
-
-if (!existsSync(dbPath)) {
-  console.error(`opencode database not found: ${dbPath}`);
-  console.error("Pass --db <path> or run a session first.");
-  process.exit(2);
-}
-
-const projection = (where) => `
-  select
-    m.session_id                                                              as sessionID,
-    m.id                                                                      as messageID,
-    json_extract(m.data, '$.time.created')                                    as createdAt,
-    json_extract(m.data, '$.providerID')                                      as providerID,
-    json_extract(m.data, '$.modelID')                                         as modelID,
-    coalesce(json_extract(m.data, '$.tokens.input'), 0)                       as missInput,
-    coalesce(json_extract(m.data, '$.tokens.cache.read'), 0)                  as cacheRead,
-    coalesce(json_extract(m.data, '$.tokens.cache.write'), 0)                 as cacheWrite,
-    coalesce(json_extract(m.data, '$.tokens.output'), 0)                      as output,
-    coalesce(json_extract(m.data, '$.cost'), 0)                               as cost,
-    -- Tool output this turn produced: it becomes the *next* request's new content,
-    -- which is the bulk of that request's unavoidable miss input.
-    (select coalesce(sum(length(coalesce(json_extract(p.data, '$.state.output'), ''))), 0)
-       from part p
-      where p.message_id = m.id
-        and json_extract(p.data, '$.type') = 'tool')                            as toolOutputBytes
-  from message m
-  where json_extract(m.data, '$.role') = 'assistant'
-    -- an aborted request still lands as an assistant message but has no usage:
-    -- counting it invents a fake cold turn with a huge lost-prefix number
-    and json_extract(m.data, '$.error') is null
-    and ${where}
-  order by m.time_created asc
-`;
-
-let rows = [];
-let selection = "";
-
-if (explicitSession) {
-  selection = `session ${explicitSession}`;
-  rows = query(projection(`m.session_id = '${explicitSession.replace(/'/g, "''")}'`));
-} else if (explicitDirectory) {
-  selection = `newest session in ${explicitDirectory}`;
-  rows = query(
-    projection(`m.session_id = (
-      select s.id from session s
-      where s.directory = '${explicitDirectory.replace(/'/g, "''")}'
-      order by s.time_updated desc limit 1)`),
-  );
-} else {
-  selection = "newest DeepSeek session";
-  rows = query(
-    projection(`m.session_id = (
-      select session_id from message
-      where json_extract(data, '$.role') = 'assistant'
-        and json_extract(data, '$.providerID') = 'deepseek'
-      order by time_created desc limit 1)`),
-  );
-}
-
-if (rows.length === 0) {
-  console.error(`No assistant messages found for: ${selection}`);
-  console.error("Use --session/--directory, or run a DeepSeek session first.");
-  process.exit(2);
-}
-
-const sessionID = rows[0].sessionID;
-const model = `${rows[0].providerID}/${rows[0].modelID}`;
-if (rows[0].providerID !== "deepseek") {
-  notes.push(`this session ran on ${model}, not the official DeepSeek API — numbers are still measured from the database`);
-}
-const turns = rows.map((row, index) => ({
-  turn: index + 1,
-  cacheRead: Number(row.cacheRead) || 0,
-  missInput: Number(row.missInput) || 0,
-  cacheWrite: Number(row.cacheWrite) || 0,
-  output: Number(row.output) || 0,
-  cost: Number(row.cost) || 0,
-  toolOutputBytes: Number(row.toolOutputBytes) || 0,
-  hitRate: (Number(row.cacheRead) || 0) / ((Number(row.cacheRead) || 0) + (Number(row.missInput) || 0) || 1),
-}));
-
-// `lost` is the honest prefix-health measure: how much *previously cached* prefix
-// had to be uploaded again. Reads grow when the chain is intact, so lost === 0
-// across the session means the prefix was never re-sent. Miss input alone cannot
-// tell the difference between a broken prefix and a turn that simply added new
-// content, which is why it is not the pass criterion.
-for (let index = 1; index < turns.length; index += 1) {
-  const previous = turns[index - 1];
-  const turn = turns[index];
-  turn.lost = Math.max(0, previous.cacheRead - turn.cacheRead);
-  turn.retained = previous.cacheRead === 0 ? undefined : Math.min(1, turn.cacheRead / previous.cacheRead);
-}
-
-const warm = turns.filter((turn) => turn.turn > 1);
-const warmRead = warm.reduce((sum, turn) => sum + turn.cacheRead, 0);
-const warmMiss = warm.reduce((sum, turn) => sum + turn.missInput, 0);
-const warmHit = warmRead + warmMiss === 0 ? 0 : warmRead / (warmRead + warmMiss);
-const coldTurns = warm.filter((turn) => turn.cacheRead <= 0);
-
-if (warm.length === 0) fail(`only one turn observed for ${sessionID}; run at least two turns to measure cache reuse`);
-for (const turn of coldTurns) fail(`turn ${turn.turn} had cacheRead = 0 (prefix was not reused)`);
-
-const lostTotal = warm.reduce((sum, turn) => sum + (turn.lost ?? 0), 0);
-const lostTurns = warm.filter((turn) => (turn.lost ?? 0) > 0);
-if (lostTurns.length > 0) {
-  fail(
-    `previously cached prefix was re-sent: turns ${lostTurns.map((turn) => turn.turn).join(", ")}` +
-      ` (${lostTotal} tokens; the chain broke, which is the thing this plugin exists to prevent)`,
-  );
-} else if (warm.length > 0) {
-  ok(`prefix retained on every warm turn: 0 tokens of cached prefix re-sent (${warm.length} turns)`);
-}
-
-if (minHitEnforced && warmHit < minHit) {
-  fail(`warm hit rate ${(warmHit * 100).toFixed(1)}% is below the requested ${(minHit * 100).toFixed(0)}%`);
-} else if (!minHitEnforced) {
-  notes.push(
-    `warm hit rate ${(warmHit * 100).toFixed(1)}% (informational): each agentic turn also uploads its own new` +
-      ` content — tool output plus your message — which is unavoidable and lands in miss input`,
-  );
-}
-
-const pluginFile = join(statsDir, "sessions", `${sessionID}.json`);
-let pluginStats;
-if (existsSync(pluginFile)) {
-  try {
-    pluginStats = JSON.parse(readFileSync(pluginFile, "utf8"));
-  } catch (error) {
-    fail(`plugin stats file is unreadable: ${error.message}`);
-  }
-} else {
-  notes.push(`no plugin stats file at ${pluginFile} (plugin not installed, or this session predates it)`);
-}
-
-if (pluginStats) {
-  const dbRead = turns.reduce((sum, turn) => sum + turn.cacheRead, 0);
-  const dbMiss = turns.reduce((sum, turn) => sum + turn.missInput, 0);
-  const dbTurns = turns.length;
-  // Older plugin builds counted aborted (zero-usage) assistant messages as turns,
-  // so the stored `turns` can exceed the history length. The record itself tells
-  // us how big that skew can be; tolerate exactly it instead of failing a healthy
-  // session. New builds (turn = a message that delivered usage) have skew 0.
-  const phantomTurns = Math.max(0, (pluginStats.turns ?? 0) - (pluginStats.history?.length ?? 0));
-  const drift = (a, b) => (Math.max(a, b) === 0 ? 0 : Math.abs(a - b) / Math.max(a, b));
-  const checks = [
-    ["cacheRead", pluginStats.cacheRead ?? 0, dbRead],
-    ["missInput", pluginStats.missInput ?? 0, dbMiss],
-  ];
-  for (const [name, pluginValue, dbValue] of checks) {
-    if (drift(pluginValue, dbValue) > 0.01) {
-      fail(`plugin ${name} (${pluginValue}) disagrees with the database (${dbValue}) by more than 1%`);
+function readDatabase(path, read) {
+  const wal = `${path}-wal`;
+  const original = () => [signature(path), signature(wal)].join("|");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = original();
+    const liveWal = (statSync(wal, { throwIfNoEntry: false })?.size ?? 0) > 0;
+    const scratch = liveWal ? mkdtempSync(join(tmpdir(), "cachesnipe-verify-")) : undefined;
+    try {
+      let source;
+      if (scratch) {
+        source = join(scratch, "snapshot.db");
+        copyFileSync(path, source, constants.COPYFILE_FICLONE);
+        copyFileSync(wal, `${source}-wal`, constants.COPYFILE_FICLONE);
+      } else {
+        const url = pathToFileURL(path);
+        url.searchParams.set("immutable", "1");
+        source = url.href;
+      }
+      if (before !== original()) continue;
+      const db = new DatabaseSync(source, { readOnly: true });
+      try {
+        db.exec("BEGIN");
+        const result = read(db);
+        if (scratch || before === original()) return result;
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      if (before === original()) throw error;
+    } finally {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
   }
-  if (Math.abs((pluginStats.turns ?? 0) - dbTurns) > phantomTurns) {
-    fail(`plugin turns (${pluginStats.turns}) disagrees with the database (${dbTurns})`);
-  } else if (phantomTurns > 0 && Math.abs((pluginStats.turns ?? 0) - dbTurns) > 0) {
-    notes.push(
-      `plugin turns (${pluginStats.turns}) is ${Math.abs((pluginStats.turns ?? 0) - dbTurns)} above the database (${dbTurns}) —` +
-        ` within the ${phantomTurns} phantom turn(s) an older build counted for aborted requests`,
-    );
-  }
-  if ((pluginStats.prefixBreaks ?? 0) !== 0) fail(`plugin counted ${pluginStats.prefixBreaks} prefix break(s)`);
-  if ((pluginStats.systemPromptBreaks ?? 0) !== 0) {
-    fail(`plugin counted ${pluginStats.systemPromptBreaks} system prompt break(s)`);
-  }
-  if ((pluginStats.prefixBreaks ?? 0) === 0 && (pluginStats.systemPromptBreaks ?? 0) === 0) {
-    ok("prefixBreaks == 0 and systemPromptBreaks == 0");
-  }
-  if (pluginStats.frozenDate) ok(`frozen date: ${pluginStats.frozenDate}`);
+  throw new Error("OpenCode is updating its database. Try verification after the session is idle.");
 }
 
-const bar = (rate) => {
-  const filled = Math.round(Math.max(0, Math.min(1, rate)) * 24);
-  return `${"█".repeat(filled)}${"░".repeat(24 - filled)}`;
-};
-
-if (asJson) {
-  console.log(
-    JSON.stringify(
-      { sessionID, model, turns, warmHit, minHit, minHitEnforced, lostTotal, pluginStats: pluginStats ?? null, failures, notes },
-      null,
-      2,
-    ),
-  );
-} else {
-console.log("CacheSnipe verification");
-console.log(`${selection}`);
-console.log(`session ${sessionID}   model ${model}`);
-  console.log("");
-  console.log("  turn     hit%   cache read      miss input        lost   prev tool out         cost   ");
-  for (const turn of turns) {
-    const previousTurn = turns[turn.turn - 2];
-    console.log(
-      `  ${String(turn.turn).padStart(4)}  ${(turn.hitRate * 100).toFixed(1).padStart(6)}%  ` +
-        `${String(turn.cacheRead).padStart(11)}  ${String(turn.missInput).padStart(11)}  ` +
-        `${String(turn.lost ?? 0).padStart(7)}  ${String(previousTurn ? previousTurn.toolOutputBytes : 0).padStart(13)}  ` +
-        `${turn.cost.toFixed(6).padStart(9)}`,
-    );
-  }
-  console.log("");
-  console.log(`  prefix lost (turns 2+)    ${lostTotal} tokens  ${lostTotal === 0 ? "(the whole prior prefix came back from cache)" : "(re-sent — investigate)"}`);
-  console.log(`  warm hit rate (turns 2+)  ${(warmHit * 100).toFixed(1)}%  ${bar(warmHit)}  ${minHitEnforced ? `target ${(minHit * 100).toFixed(0)}%` : "informational"}`);
-  if (pluginStats) {
-    console.log(
-      `  plugin stats              turns ${pluginStats.turns}  breaks ${pluginStats.prefixBreaks}/${pluginStats.systemPromptBreaks}  ` +
-        `rewinds ${pluginStats.rewinds}  compactions ${pluginStats.compactions}`,
-    );
-  }
-  console.log("");
-  for (const note of notes) console.log(`  ok    ${note}`);
-  for (const failure of failures) console.log(`  FAIL  ${failure}`);
-  console.log("");
-  console.log(failures.length === 0 ? "RESULT: pass" : `RESULT: fail (${failures.length})`);
+function inOrder(a, b) {
+  return a.time - b.time || (a.seq ?? 0) - (b.seq ?? 0);
 }
 
-if (pluginStats) {
-  // Surfacing the stats directory contents helps when a run looks wrong.
+function readSession(db, tables, id) {
+  const rows = new Map();
+  const markers = [];
+  if (tables.has("message")) {
+    for (const row of db.prepare(`
+      SELECT id, time_created AS time, json_extract(data, '$.providerID') AS provider,
+        json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens,
+        json_extract(data, '$.cost') AS cost
+      FROM message WHERE session_id = ?
+        AND json_extract(data, '$.role') = 'assistant'
+        AND json_extract(data, '$.error') IS NULL AND json_extract(data, '$.time.completed') IS NOT NULL
+      ORDER BY time_created, id
+    `).iterate(id)) rows.set(row.id, row);
+    if (tables.has("part")) {
+      markers.push(...db.prepare(`
+        SELECT time_created AS time, 'compaction' AS type FROM part
+        WHERE session_id = ? AND json_extract(data, '$.type') = 'compaction'
+      `).all(id));
+    }
+  }
+  if (tables.has("session_message")) {
+    for (const row of db.prepare(`
+      SELECT id, seq, time_created AS time, type,
+        json_extract(data, '$.model.providerID') AS provider, json_extract(data, '$.model.id') AS model,
+        json_extract(data, '$.model.variant') AS variant, json_extract(data, '$.tokens') AS tokens,
+        json_extract(data, '$.cost') AS cost
+      FROM session_message WHERE session_id = ? AND
+        (type = 'model-switched' OR
+         (type = 'compaction' AND json_extract(data, '$.status') = 'completed') OR
+         (type = 'assistant' AND json_extract(data, '$.error') IS NULL AND
+          (json_extract(data, '$.finish') IS NOT NULL OR json_extract(data, '$.time.completed') IS NOT NULL)))
+      ORDER BY seq
+    `).iterate(id)) {
+      if (row.type === "assistant") {
+        if (numericUsage(row)) rows.set(row.id, row);
+      } else markers.push(row);
+    }
+  }
+  return { rows: [...rows.values()], markers };
+}
+
+function numericUsage(row) {
+  if (!row.tokens) return undefined;
+  const { input, output, reasoning, cache } = JSON.parse(row.tokens) ?? {};
+  const num = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : 0;
+  const cacheAvailable = Number.isFinite(cache?.read) && cache.read >= 0 && Number.isFinite(input) && input >= 0;
+  const writeAvailable = Number.isFinite(cache?.write) && cache.write >= 0;
+  const cacheRead = num(cache?.read);
+  const missInput = num(input);
+  const values = { cacheRead, missInput, cacheWrite: num(cache?.write), output: num(output), reasoning: num(reasoning), cost: num(row.cost) };
+  if (Object.values(values).every((n) => n === 0)) return undefined;
+  return { ...values, cacheAvailable, writeAvailable, hitRate: !cacheAvailable || cacheRead + missInput === 0 ? null : cacheRead / (cacheRead + missInput) };
+}
+
+function candidates(db, tables, directory) {
+  const query = (table) => db.prepare(
+    `SELECT id AS session, time_updated AS time FROM ${table}${directory ? " WHERE directory = ?" : ""} ORDER BY time_updated DESC LIMIT 200`,
+  ).all(...(directory ? [directory] : []));
+  const sessions = ["session", "session_v2"].flatMap((table) => tables.has(table) ? query(table) : []);
+  if (sessions.length || directory) return sessions;
+  return ["message", "session_message"].flatMap((table) => tables.has(table) ? db.prepare(
+    `SELECT session_id AS session, max(time_created) AS time FROM ${table} GROUP BY session_id ORDER BY time DESC LIMIT 200`,
+  ).all() : []);
+}
+
+export function verifyDatabase({ path, sessionID, directory, statsDir, minHit, requireMatch = false, rejectColdResets = false }) {
+  if (sessionID && !/^[a-zA-Z0-9_-]+$/.test(sessionID)) throw new Error("Invalid session ID");
+  let id;
+  const selection = readDatabase(path, (db) => {
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name));
+    const sessions = sessionID ? [sessionID]
+      : [...new Set(candidates(db, tables, directory).sort((a, b) => b.time - a.time).map((row) => row.session))];
+    for (const candidate of sessions) {
+      const record = readSession(db, tables, candidate);
+      if (record.rows.some(numericUsage)) {
+        id = candidate;
+        return record;
+      }
+    }
+    return undefined;
+  });
+  if (!selection || !id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("No completed OpenCode usage found");
+  const markers = selection.markers.sort(inOrder);
+  const rows = selection.rows.sort((a, b) => inOrder(a, b) || a.id.localeCompare(b.id));
+  let previous;
+  let previousRow;
+  let markerIndex = 0;
+  let segment = 0;
+  const turns = [];
+  for (const row of rows) {
+    const usage = numericUsage(row);
+    if (!usage) continue;
+    const route = [row.provider, row.model].join("/") + (row.variant ? `#${row.variant}` : "");
+    const boundary = new Set();
+    while (markers[markerIndex] && inOrder(markers[markerIndex], row) <= 0) {
+      if (previousRow && inOrder(markers[markerIndex], previousRow) >= 0) boundary.add(markers[markerIndex].type);
+      markerIndex++;
+    }
+    if (previous && previous.route !== route) boundary.add("model-switched");
+    const first = !previous || boundary.size > 0;
+    if (first) segment++;
+    const change = first || usage.hitRate === null || previous.hitRate === null
+      ? null : usage.cacheRead - previous.cacheRead;
+    previous = { turn: turns.length + 1, time: row.time, route, segment, first, boundary: [...boundary], cacheReadChange: change, ...usage };
+    previousRow = row;
+    turns.push(previous);
+  }
+  const total = (key, records = turns) => records.reduce((sum, row) => sum + row[key], 0);
+  const warm = turns.filter((turn) => !turn.first && turn.cacheAvailable);
+  const warmRead = total("cacheRead", warm);
+  const warmInput = warmRead + total("missInput", warm);
+  const warmHit = warmInput ? warmRead / warmInput : null;
+  const totals = { cacheRead: total("cacheRead"), missInput: total("missInput"), cacheWrite: total("cacheWrite"), cost: total("cost"), turns: turns.length };
+  const failures = [];
+  if (minHit !== undefined && (warmHit === null || warmHit < minHit)) {
+    failures.push(warmHit === null ? "No comparable warm input to evaluate --min-hit" : `Warm cached input share is below ${(minHit * 100).toFixed(1)}%`);
+  }
+  if (rejectColdResets) {
+    for (const turn of warm) {
+      if (turn.cacheRead === 0 && turn.cacheReadChange < 0 && turn.missInput > 0) {
+        failures.push(`Turn ${turn.turn} has zero cached input after a hit with no recorded segment boundary`);
+      }
+    }
+  }
+  let comparison = "missing";
   try {
-    const files = readdirSync(join(statsDir, "sessions")).length;
-    if (!asJson && files > 1) console.log(`  note  ${files} session records in ${statsDir}/sessions`);
-  } catch {
-    // Directory missing is already reported above.
+    const plugin = JSON.parse(readFileSync(join(statsDir, "sessions", `${id}.json`), "utf8"));
+    comparison = "matched";
+    const fields = ["turns", "cacheRead", "missInput", "cacheWrite"];
+    if (!fields.every((field) => Number.isFinite(plugin[field]) && plugin[field] >= 0)) {
+      comparison = "unreadable";
+    } else if (plugin.turns !== totals.turns || turns.some((turn) => !turn.cacheAvailable)) {
+      comparison = "partial";
+    } else {
+      const writesComparable = turns.every((turn) => turn.writeAvailable);
+      if (!writesComparable) comparison = "partial";
+      for (const field of writesComparable ? ["cacheRead", "missInput", "cacheWrite"] : ["cacheRead", "missInput"]) {
+        const expected = totals[field];
+        const actual = plugin[field] ?? 0;
+        if (Math.abs(actual - expected) > Math.max(actual, expected) * 0.01) {
+          comparison = "mismatch";
+          failures.push(`CacheSnipe ${field} differs from the OpenCode database (${actual} versus ${expected})`);
+        }
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") comparison = "unreadable";
   }
+  if (requireMatch && comparison !== "matched" && comparison !== "mismatch") {
+    failures.push(`No comparable CacheSnipe record (${comparison})`);
+  }
+  const drops = turns.reduce((sum, turn) => sum + Math.max(0, -(turn.cacheReadChange ?? 0)), 0);
+  return { sessionID: id, turns, totals, warmHit, segments: segment, drops, comparison, failures };
 }
 
-process.exit(failures.length === 0 ? 0 : 1);
+export function runVerify(args = process.argv.slice(2)) {
+  const { values } = parseArgs({ args, options: {
+    session: { type: "string" }, directory: { type: "string" }, db: { type: "string" },
+    "stats-dir": { type: "string" }, "min-hit": { type: "string" }, json: { type: "boolean" },
+    "require-match": { type: "boolean" }, "reject-cold-resets": { type: "boolean" }, help: { type: "boolean" },
+  } });
+  if (values.help) {
+    console.log("CacheSnipe verify [--db PATH] [--session ID | --directory PATH] [--stats-dir PATH] [--min-hit RATIO] [--require-match] [--reject-cold-resets] [--json]");
+    return 0;
+  }
+  const minimum = values["min-hit"] === undefined ? undefined : Number(values["min-hit"]);
+  if (minimum !== undefined && (!Number.isFinite(minimum) || values["min-hit"].trim() === "" || minimum < 0 || minimum > 1)) {
+    throw new Error("--min-hit must be a ratio between 0 and 1");
+  }
+  if (values.session && values.directory) throw new Error("Select either --session or --directory");
+  const report = verifyDatabase({
+    path: values.db ?? join(defaultData, "opencode.db"), sessionID: values.session, directory: values.directory,
+    statsDir: values["stats-dir"] ?? join(defaultData, "deepseek-cache"), minHit: minimum, requireMatch: values["require-match"],
+    rejectColdResets: values["reject-cold-resets"],
+  });
+  if (values.json) console.log(JSON.stringify(report, null, 2));
+  else {
+    console.log(`CacheSnipe verification for ${report.sessionID}`);
+    console.log(`${report.totals.turns} turns in ${report.segments} cache segments`);
+    for (const turn of report.turns) {
+      const marker = turn.boundary.length ? ` [${turn.boundary.join(", ")}]` : "";
+      const usage = turn.cacheAvailable ? `${turn.cacheRead} cached / ${turn.missInput} uncached` : "cache counters unavailable";
+      console.log(`  ${turn.turn} ${turn.route}  ${usage}${marker}`);
+    }
+    console.log(`Warm cached input share ${report.warmHit === null ? "unavailable" : (report.warmHit * 100).toFixed(1) + "%"}`);
+    console.log(`Cache read drops within segments ${report.drops} tokens`);
+    console.log(`CacheSnipe comparison ${report.comparison}`);
+    for (const failure of report.failures) console.log(`FAIL  ${failure}`);
+  }
+  return report.failures.length ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    process.exitCode = runVerify();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

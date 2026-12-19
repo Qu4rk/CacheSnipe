@@ -16,7 +16,7 @@
   },
   "homepage": "https://github.com/Qu4rk/CacheSnipe#readme",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
