@@ -1,0 +1,42 @@
+{
+  "base_commit": "e4868efe686317f9cff7680cbfbc6a194c43bb83",
+  "blocked_from": null,
+  "blocker": null,
+  "candidate_head": "e4868efe686317f9cff7680cbfbc6a194c43bb83",
+  "convergence_continue_count": 0,
+  "created_at": "2026-12-19T20:32:32Z",
+  "escalation_reason": null,
+  "last_convergence_action": null,
+  "last_convergence_actor": null,
+  "last_convergence_reason": null,
+  "last_review_fingerprints": {
+    "docs/CLI.md": "0dd158d61e3e5feaceb1d89877c5fb595704197ad8d1228e83ab4f12bc5e1eef",
+    "package-lock.json": "f7eb0a2888d192f3c5e1d8d356c48d7919f9da833ab9c7799ca9c74931d3911f",
+    "package.json": "a9e3dc72e51746d8ada3169ed7d3c52ac0d6456816f71f56930dfaac0b3bca40",
+    "scripts/cachesnipe.mjs": "145608bf19ae0c93079421ca68b251daa1faa784715de759021aa1befb4e0c69",
+    "scripts/cli.test.mjs": "d18df0d90a96209021f13e596f89c3d76aa43bda63e76fb5f5eb366f2d36b598",
+    "scripts/install.mjs": "8b65a496526fc7af5a425bcd244bd6643dbf95aa8d2a46e54e9d677c3e9737a3"
+  },
+  "last_reviewed_head": "e4868efe686317f9cff7680cbfbc6a194c43bb83",
+  "latest_verdict": "APPROVED",
+  "max_replans": 1,
+  "max_review_rounds": 3,
+  "phase": "APPROVED",
+  "plan_revision": 1,
+  "replan_count": 0,
+  "review_gate": {
+    "failed_required_ac": 0,
+    "open_findings": 0,
+    "unverified_required_ac": 0
+  },
+  "review_round": 2,
+  "run_id": "20261219203232-add-read-only-cachesnipe-cli-stats-and-sanit",
+  "schema_version": 2,
+  "senior_author_actor": null,
+  "senior_authored_delta": false,
+  "senior_recovery_active": false,
+  "senior_recovery_count": 0,
+  "senior_recovery_required": false,
+  "task": "Add read-only CacheSnipe CLI stats and sanitized JSON export",
+  "updated_at": "2026-12-19T20:43:13Z"
+}

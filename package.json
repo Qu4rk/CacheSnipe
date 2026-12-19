@@ -31,12 +31,24 @@
     "patch-config": "node scripts/patch-config.mjs",
     "install-plugin": "./install.sh --yes",
     "reconcile": "npm run build && node scripts/reconcile.mjs",
-    "hostcheck:v2": "npm run build && python3 scripts/hostcheck-v2.py"
+    "hostcheck:v2": "npm run build && python3 scripts/hostcheck-v2.py",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.31",
     "@opencode/plugin": "2.5.1",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
-  }
+  },
+  "bin": {
+    "cachesnipe": "./scripts/cachesnipe.mjs"
+  },
+  "files": [
+    "dist/src",
+    "scripts",
+    "commands",
+    "assets",
+    "install.sh",
+    "docs"
+  ]
 }

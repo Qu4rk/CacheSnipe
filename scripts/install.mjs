@@ -132,9 +132,11 @@ async function install() {
       input.close();
     }
   }
-  if (!existsSync(join(repo, "node_modules", "typescript", "package.json"))) run("npm", ["ci", "--no-audit", "--no-fund"]);
-  run("npm", ["run", "build"]);
-  if (!existsSync(join(repo, entryPath))) throw new Error("Build did not produce the plugin entrypoint");
+  if (existsSync(join(repo, "tsconfig.json"))) {
+    if (!existsSync(join(repo, "node_modules", "typescript", "package.json"))) run("npm", ["ci", "--no-audit", "--no-fund"]);
+    run("npm", ["run", "build"]);
+  }
+  if (!existsSync(join(repo, entryPath))) throw new Error("Compiled plugin entrypoint is missing; build the checkout before installing");
   for (const change of pending) replaceFile(change);
   console.log("Restart OpenCode to load CacheSnipe.");
 }
