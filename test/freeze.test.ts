@@ -459,3 +459,25 @@ test("strict compaction leaves the prompt alone after a switch to an unsupported
     ctx.cleanup();
   }
 });
+
+test("explicit provider filters do not enable strict prompt replay for unverified models", async () => {
+  const ctx = tempContext();
+  try {
+    const run = harness(ctx, resolveOptions({ mode: "strict", providers: ["inferway"] }));
+    const input = { sessionID: "custom", providerID: "inferway", modelID: "qwen-35b" };
+    await run(input, systemPrompt({ date: "Mon Sep 14 2026" }));
+    const next = systemPrompt({ date: "Tue Sep 15 2026" });
+    assert.deepEqual(await run(input, [...next]), next);
+  } finally { ctx.cleanup(); }
+});
+
+test("hosted DeepSeek preserves live context even when strict mode is selected", async () => {
+  const ctx = tempContext();
+  try {
+    const run = harness(ctx, resolveOptions({ mode: "strict" }));
+    const input = { sessionID: "hosted", providerID: "opencode", modelID: "deepseek-v4.1-flash-free" };
+    await run(input, systemPrompt({ date: "Mon Sep 14 2026" }));
+    const next = systemPrompt({ date: "Tue Sep 15 2026" });
+    assert.deepEqual(await run(input, [...next]), next);
+  } finally { ctx.cleanup(); }
+});

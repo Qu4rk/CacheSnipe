@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createCompactingHook } from "./compaction.js";
 import { createSystemTransform } from "./freeze.js";
 import { createMessagesTransform } from "./guard.js";
+import { isTelemetryModel } from "./models.js";
 import { createLogger, type Logger, type LogSink } from "./log.js";
 import { SessionRegistry } from "./registry.js";
 import type { ConfigSnapshot } from "./render.js";
@@ -132,12 +133,13 @@ function notify(logger: Logger, title: string, message: string): void {
   }
 }
 
-function wrap<F extends (...args: any[]) => Promise<any>>(name: string, fn: F, logger: Logger): F {
+function wrap<F extends (...args: any[]) => Promise<any>>(name: string, fn: F, logger: Logger, propagate = false): F {
   const wrapped = async (...args: Parameters<F>): Promise<void> => {
     try {
       await fn(...args);
     } catch (error) {
       logger.error(`${name} hook failed`, { error: describeError(error) });
+      if (propagate) throw error;
     }
   };
   return wrapped as unknown as F;
@@ -365,13 +367,16 @@ async function start(input: RuntimeInput, rawOptions?: PluginOptions): Promise<H
       if (info?.role === "assistant" && isLiveRequest(info.time)) fired.request = true;
       scheduleHookDiagnostics();
       await eventHook(hookInput);
-    }, logger),
+    }, logger, input.host === "v2"),
 
     "dispose": async () => {
       if (diagnosticsTimer) clearTimeout(diagnosticsTimer);
+      const pending = await eventHook.drain();
+      if (pending > 0) logger.warn("usage updates remain uncommitted at shutdown", { count: pending });
       registry.flush();
       store.flushAll();
       store.writeDerived();
+      store.close();
       logger.info("cachesnipe disposed");
     },
   };
@@ -404,6 +409,7 @@ async function start(input: RuntimeInput, rawOptions?: PluginOptions): Promise<H
 }
 
 export const server: Plugin = start;
-export const setup = createV2Setup(start, (options) => resolveOptions(options).statsDir);
+export const setup = createV2Setup(start, (options) => resolveOptions(options).statsDir,
+  (identity, options) => isTelemetryModel(identity, resolveOptions(options)));
 
 export default { id: PLUGIN_ID, server, setup };

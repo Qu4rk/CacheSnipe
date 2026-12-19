@@ -157,6 +157,7 @@ export function createMessagesTransform(deps: GuardDeps): NonNullable<Hooks["exp
     session.chain = next;
     if (verdict.kind === "first") return;
 
+    if (verdict.kind === "compaction") registry.consumeCompaction(session);
     const stats = session.stats;
     if (stats) {
       stats.requests += 1;
@@ -184,7 +185,6 @@ export function createMessagesTransform(deps: GuardDeps): NonNullable<Hooks["exp
       deps.onBreak?.(sessionID, verdict);
     } else if (verdict.kind === "compaction") {
       logger.info("history replaced by compaction; cache chain restarts", { sessionID, messages: next.length });
-      session.pendingCompaction = false;
     } else {
       logger.debug("prefix verdict", { sessionID, kind: verdict.kind, index: verdict.index, messages: next.length });
     }

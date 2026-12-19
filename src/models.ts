@@ -21,7 +21,8 @@ export function modelIdentity(model: unknown): ModelIdentity | undefined {
     record["api"] && typeof record["api"] === "string" ? record["api"] : undefined,
   );
   if (!providerID && !modelID) return undefined;
-  return { providerID: providerID ?? "", modelID: modelID ?? "" };
+  const variant = firstString(record["variant"]);
+  return { providerID: providerID ?? "", modelID: modelID ?? "", ...(variant ? { variant } : {}) };
 }
 
 function firstString(...values: unknown[]): string | undefined {
@@ -36,16 +37,25 @@ export function isDeepseekModel(identity: ModelIdentity | undefined, options: Re
   if (!identity) return false;
   const provider = identity.providerID.toLowerCase();
   const model = identity.modelID.toLowerCase();
-  if (options.providers.length > 0 && !options.providers.includes(provider)) return false;
+  if (options.providers.length > 0 && !options.providers.some((entry) => entry.toLowerCase() === provider)) return false;
   if (options.models.length > 0 && !options.models.some((entry) => model.includes(entry.toLowerCase()))) {
     return false;
   }
-  return (
-    provider === "deepseek" ||
-    provider.includes("deepseek") ||
-    model.includes("deepseek") ||
-    options.providers.length > 0
-  );
+  return provider === "deepseek" || (provider === "opencode" && model.includes("deepseek"));
+}
+
+/** Strict replay has only been established for the direct DeepSeek route. */
+export function isStrictCompatible(identity: ModelIdentity | undefined, options: ResolvedOptions): boolean {
+  return identity?.providerID.toLowerCase() === "deepseek" && isDeepseekModel(identity, options);
+}
+
+/** Telemetry does not imply that a provider supports prompt transformations. */
+export function isTelemetryModel(identity: ModelIdentity | undefined, options: ResolvedOptions): boolean {
+  if (!options.enabled || !identity || (!identity.providerID && !identity.modelID)) return false;
+  const provider = identity.providerID.toLowerCase();
+  const model = identity.modelID.toLowerCase();
+  return (options.providers.length === 0 || options.providers.some((entry) => entry.toLowerCase() === provider)) &&
+    (options.models.length === 0 || options.models.some((entry) => model.includes(entry.toLowerCase())));
 }
 
 export function describeModel(identity: ModelIdentity | undefined): string {

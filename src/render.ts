@@ -1,5 +1,5 @@
 import { DEEPSEEK_PRICE_DATE, savingsAt, formatTokens, formatUsd, type PriceTable } from "./prices.js";
-import type { SessionStats, TurnPoint } from "./types.js";
+import { REPORTED, type SessionStats, type TurnPoint, type UsageCoverage } from "./types.js";
 
 /**
  * Pure renderers for the two files the `/cache-stats` and `/cache-graph`
@@ -31,9 +31,14 @@ export function hitRateOf(stats: Pick<SessionStats, "cacheRead" | "missInput">):
   return denom === 0 ? 0 : stats.cacheRead / denom;
 }
 
+/** Whether at least one comparable turn follows a segment's first request. */
+export function hasWarmTurn(history: TurnPoint[]): boolean {
+  return history.some((point) => point.turn > 1 && !point.boundary && rateReported(point));
+}
+
 /** Cached input share over the recorded turns after the first. */
 export function warmHitRate(history: TurnPoint[]): number {
-  const warm = history.filter((point) => point.turn > 1);
+  const warm = history.filter((point) => point.turn > 1 && !point.boundary && rateReported(point));
   if (warm.length === 0) return 0;
   let read = 0;
   let miss = 0;
@@ -49,6 +54,7 @@ export function warmHitRate(history: TurnPoint[]): number {
 export function cacheReadDrop(history: TurnPoint[]): number {
   let lost = 0;
   for (let index = 1; index < history.length; index += 1) {
+    if (history[index]?.boundary) continue;
     lost += Math.max(0, (history[index - 1]?.cacheRead ?? 0) - (history[index]?.cacheRead ?? 0));
   }
   return lost;
@@ -58,13 +64,38 @@ export function pct(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
+function rateReported(point: TurnPoint): boolean {
+  return point.hitRate !== null && ((point.reportedMask ?? 0) & (REPORTED.input | REPORTED.cacheRead)) === (REPORTED.input | REPORTED.cacheRead);
+}
+
+function completeRate(stats: SessionStats): boolean {
+  return stats.coverage?.input === "complete" && stats.coverage.cacheRead === "complete" && !stats.accountingUnresolved && !stats.conflictingSteps && !stats.unmatchedSteps;
+}
+
+function metric(value: number, status: UsageCoverage[keyof UsageCoverage] | undefined, format: (n: number) => string): string {
+  if (!status || status === "unavailable") return "unavailable";
+  return `${format(value)}${status === "partial" ? " (partial)" : ""}`;
+}
+
+function statusFor(stats: SessionStats, key: keyof UsageCoverage): UsageCoverage[keyof UsageCoverage] {
+  const status = stats.coverage?.[key] ?? "unavailable";
+  return status === "complete" && (stats.accountingUnresolved || stats.conflictingSteps || stats.unmatchedSteps) ? "partial" : status;
+}
+
+function combinedStatus(sessions: SessionStats[], key: keyof UsageCoverage): UsageCoverage[keyof UsageCoverage] {
+  const statuses = sessions.map((session) => statusFor(session, key));
+  if (statuses.length === 0 || statuses.every((status) => status === "unavailable")) return "unavailable";
+  return statuses.every((status) => status === "complete") ? "complete" : "partial";
+}
+
 function trendLines(stats: SessionStats): string[] {
   const lines: string[] = [];
   for (const point of stats.history.slice(-20)) {
-    const first = point.turn === 1 ? "  first observed turn" : "";
-    lines.push(
-      `  ${String(point.turn).padStart(3)}  ${pct(point.hitRate).padStart(6)}  ${bar(point.hitRate)} ${first}`,
-    );
+    const first = point.turn === 1 ? "  first observed turn" : point.boundary ? `  after ${point.boundary}` : "";
+    lines.push(!stats.accountingUnresolved && !stats.conflictingSteps && !stats.unmatchedSteps && rateReported(point)
+      ? `  ${String(point.turn).padStart(3)}  ${pct(point.hitRate ?? 0).padStart(6)}  ${bar(point.hitRate ?? 0)} ${first}`
+       : `  ${String(point.turn).padStart(3)}  unavailable (${stats.accountingUnresolved || stats.conflictingSteps || stats.unmatchedSteps ? "incomplete accounting" : "cache or input not reported"})${first}`);
+
   }
   return lines.length > 0 ? lines : ["  (no turns recorded yet)"];
 }
@@ -74,6 +105,7 @@ function formatRange([low, high]: readonly [number, number]): string {
 }
 
 function discountForSession(stats: SessionStats, table: PriceTable): string {
+  if (stats.coverage?.cacheRead !== "complete" || stats.accountingUnresolved || stats.conflictingSteps || stats.unmatchedSteps) return "unavailable (incomplete cache accounting)";
   let accounted = 0;
   const range: [number, number] = [0, 0];
   let free = true;
@@ -107,13 +139,19 @@ function sessionSection(
   const lines: string[] = [
     `this session  ${stats.sessionID}  ${stats.providerID}/${stats.modelID}`,
     `  turns                 ${stats.turns} assistant messages / ${stats.requests} requests`,
-    `  hit rate (turns 2+)   ${warm === 0 && stats.history.length <= 1 ? "n/a (single turn so far)" : pct(warm)}   ${bar(warm)}`,
-    `  cache read drops     ${formatTokens(drop)} tok across reported turns`,
-    `  cache read            ${formatTokens(stats.cacheRead)} tok`,
-    `  miss input            ${formatTokens(stats.missInput)} tok`,
-    `  cache write           ${formatTokens(stats.cacheWrite)} tok`,
-    `  output                ${formatTokens(stats.output)} tok   reasoning ${formatTokens(stats.reasoning)} tok`,
-    `  reported cost         ${formatUsd(stats.cost)}`,
+    `  hit rate (turns 2+)   ${!completeRate(stats) ? "unavailable" : !hasWarmTurn(stats.history) ? "n/a (no comparable turns)" : `${pct(warm)}   ${bar(warm)}`}`,
+    `  cache read drops     ${statusFor(stats, "cacheRead") === "complete" ? `${formatTokens(drop)} tok across reported turns` : "unavailable"}`,
+    ...(stats.unmatchedSteps ? [`  accounting            partial: ${stats.unmatchedSteps} V2 event(s) await processing, route or order evidence`] : []),
+    ...(stats.conflictingSteps ? [`  accounting            partial: ${stats.conflictingSteps} conflicting step observation(s) retained for inspection`] : []),
+    ...(stats.accountingUnresolved ? [
+      `  accounting            partial: ${stats.accountingUnresolved} legacy item(s) await reconciliation`,
+      `  inspect               npm run reconcile -- inspect --session SESSION_ID`,
+    ] : []),
+    `  cache read            ${metric(stats.cacheRead, statusFor(stats, "cacheRead"), (n) => `${formatTokens(n)} tok`)}`,
+    `  miss input            ${metric(stats.missInput, statusFor(stats, "input"), (n) => `${formatTokens(n)} tok`)}`,
+    `  cache write           ${metric(stats.cacheWrite, statusFor(stats, "cacheWrite"), (n) => `${formatTokens(n)} tok`)}`,
+    `  output                ${metric(stats.output, statusFor(stats, "output"), (n) => `${formatTokens(n)} tok`)}   reasoning ${metric(stats.reasoning, statusFor(stats, "reasoning"), (n) => `${formatTokens(n)} tok`)}`,
+    `  reported cost         ${metric(stats.cost, statusFor(stats, "cost"), formatUsd)}`,
     `  est. read discount    ${discountForSession(stats, table)}`,
     `  latest route rates    cache read ${rate("cacheRead")}, input ${rate("input")}`,
     ...(stats.history.some((point) => point.route?.providerID === "deepseek") || price?.origin === "deepseek"
@@ -121,6 +159,7 @@ function sessionSection(
     `  prefix breaks         ${stats.prefixBreaks}`,
     `  system prompt breaks  ${stats.systemPromptBreaks}`,
     `  rewinds               ${stats.rewinds}    compactions ${stats.compactions}`,
+    ...(stats.unidentifiedCompactions ? [`  compaction identity   ${stats.unidentifiedCompactions} event(s) lack stable IDs; duplicates are possible`] : []),
     `  frozen date           ${stats.frozenDate || "(not set)"}`,
     `  prompt hash           ${stats.promptHash || "(none)"}`,
     `  blocks                ${Object.entries(stats.blocks)
@@ -128,6 +167,13 @@ function sessionSection(
       .join(" ") || "(none)"}`,
     `  first turn at         ${new Date(stats.createdAt).toISOString()}`,
   ];
+  if (stats.segments?.length) {
+    lines.push("  observed route segments");
+    for (const segment of stats.segments) {
+      const route = `${segment.providerID}/${segment.modelID}${segment.variant ? ` (${segment.variant})` : ""}`;
+      lines.push(`    turns ${segment.firstTurn}–${segment.lastTurn}${segment.boundary ? ` after ${segment.boundary}` : ""}  ${route}  cached ${metric(segment.cacheRead, (stats.accountingUnresolved || stats.conflictingSteps || stats.unmatchedSteps) && segment.coverage.cacheRead === "complete" ? "partial" : segment.coverage.cacheRead, (n) => `${formatTokens(n)} tok`)}`);
+    }
+  }
   const notes = stats.notes.slice(-6);
   lines.push(`  break causes          ${notes.length === 0 ? "none" : ""}`);
   for (const note of notes) lines.push(`    - ${note}`);
@@ -157,6 +203,7 @@ export function renderSummary(input: {
   priceTable: PriceTable;
   config?: ConfigSnapshot | undefined;
   now?: number;
+  unmatchedSteps?: number;
 }): string {
   const now = input.now ?? Date.now();
   const lines: string[] = [
@@ -165,6 +212,7 @@ export function renderSummary(input: {
     "",
   ];
 
+  if (input.unmatchedSteps) lines.push(`accounting partial: ${input.unmatchedSteps} V2 event(s) await processing, route or order evidence`, "");
   if (input.current) {
     lines.push(...sessionSection(input.current, input.priceTable, input.config));
     lines.push("");
@@ -185,12 +233,16 @@ export function renderSummary(input: {
   const promptBreaks = withUsage.reduce((sum, session) => sum + session.systemPromptBreaks, 0);
   const compactions = withUsage.reduce((sum, session) => sum + session.compactions, 0);
   const denom = read + miss;
+  const overallStatus = (key: keyof UsageCoverage): UsageCoverage[keyof UsageCoverage] => {
+    const status = combinedStatus(withUsage, key);
+    return input.unmatchedSteps && status === "complete" ? "partial" : status;
+  };
 
   lines.push(`across ${withUsage.length} session(s) in ${dirs.size} directory(ies)  [${input.priceTable.origin}]`);
-  lines.push(`  cache read            ${formatTokens(read)} tok`);
-  lines.push(`  miss input            ${formatTokens(miss)} tok`);
-  lines.push(`  blended hit rate      ${pct(denom === 0 ? 0 : read / denom)}   ${bar(denom === 0 ? 0 : read / denom)}`);
-  lines.push(`  reported cost         ${formatUsd(cost)}`);
+  lines.push(`  cache read            ${metric(read, overallStatus("cacheRead"), (n) => `${formatTokens(n)} tok`)}`);
+  lines.push(`  miss input            ${metric(miss, overallStatus("input"), (n) => `${formatTokens(n)} tok`)}`);
+  lines.push(`  blended hit rate      ${!input.unmatchedSteps && withUsage.length > 0 && withUsage.every(completeRate) ? `${pct(denom === 0 ? 0 : read / denom)}   ${bar(denom === 0 ? 0 : read / denom)}` : "unavailable"}`);
+  lines.push(`  reported cost         ${metric(cost, overallStatus("cost"), formatUsd)}`);
   lines.push(`  breaks                prefix ${breaks} / system prompt ${promptBreaks} / compactions ${compactions}`);
   lines.push("");
   lines.push("sessions (newest first)");
@@ -199,7 +251,7 @@ export function renderSummary(input: {
   if (ordered.length === 0) lines.push("  (none yet)");
   for (const session of ordered) {
     lines.push(
-      `  ${session.sessionID}  ${String(session.turns).padStart(3)} turns  ${pct(warmHitRate(session.history)).padStart(6)}  ` +
+      `  ${session.sessionID}  ${String(session.turns).padStart(3)} turns  ${(completeRate(session) && hasWarmTurn(session.history) ? pct(warmHitRate(session.history)) : "n/a").padStart(6)}  ` +
         `breaks ${session.prefixBreaks}/${session.systemPromptBreaks}  ${session.providerID}/${session.modelID}  ${session.directory}`,
     );
   }
@@ -217,18 +269,20 @@ export function renderGraph(input: {
 
   if (input.current) {
     lines.push(`session ${input.current.sessionID} (${input.current.providerID}/${input.current.modelID})`);
+    if (input.current.accountingUnresolved || input.current.conflictingSteps || input.current.unmatchedSteps) lines.push("  accounting partial: some observations require inspection");
     lines.push("  turn     hit%  cache read      miss input        cost   ");
     for (const point of input.current.history.slice(-24)) {
+      if (point.boundary) lines.push(`  -- ${point.boundary} --`);
       lines.push(
-        `  ${String(point.turn).padStart(4)}  ${pct(point.hitRate).padStart(6)}  ` +
-          `${formatTokens(point.cacheRead).padStart(11)}  ${formatTokens(point.missInput).padStart(11)}  ${formatUsd(point.cost).padStart(9)}`,
+        `  ${String(point.turn).padStart(4)}  ${(!input.current.accountingUnresolved && !input.current.conflictingSteps && !input.current.unmatchedSteps && rateReported(point) ? pct(point.hitRate ?? 0) : "n/a").padStart(6)}  ` +
+          `${((point.reportedMask ?? 0) & REPORTED.cacheRead ? formatTokens(point.cacheRead) : "n/a").padStart(11)}  ${((point.reportedMask ?? 0) & REPORTED.input ? formatTokens(point.missInput) : "n/a").padStart(11)}  ${((point.reportedMask ?? 0) & REPORTED.cost ? formatUsd(point.cost) : "n/a").padStart(9)}`,
       );
     }
     if (input.current.history.length === 0) lines.push("  (no turns recorded yet)");
     lines.push("");
     lines.push("  hit-rate bars");
     for (const point of input.current.history.slice(-24)) {
-      lines.push(`  ${String(point.turn).padStart(4)}  ${bar(point.hitRate, 24)} ${pct(point.hitRate)}`);
+      lines.push(!input.current.accountingUnresolved && !input.current.conflictingSteps && !input.current.unmatchedSteps && rateReported(point) ? `  ${String(point.turn).padStart(4)}  ${bar(point.hitRate ?? 0, 24)} ${pct(point.hitRate ?? 0)}` : `  ${String(point.turn).padStart(4)}  unavailable`);
     }
     lines.push("");
   } else {
@@ -244,9 +298,9 @@ export function renderGraph(input: {
   if (ordered.length === 0) lines.push("  (none yet)");
   for (const session of ordered) {
     const rate = warmHitRate(session.history);
-    lines.push(`  ${session.sessionID}  ${bar(rate, 20)} ${pct(rate).padStart(6)}  ${session.turns} turns`);
+    lines.push(completeRate(session) && hasWarmTurn(session.history) ? `  ${session.sessionID}  ${bar(rate, 20)} ${pct(rate).padStart(6)}  ${session.turns} turns` : `  ${session.sessionID}  unavailable  ${session.turns} turns`);
   }
   lines.push("");
-  lines.push("legend: hit rate is the provider-reported cached share of input.");
+  lines.push("legend: hit rate uses host-reported cached input; the host may normalize unavailable provider fields.");
   return `${lines.join("\n")}\n`;
 }

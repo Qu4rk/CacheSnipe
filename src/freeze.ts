@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Hooks } from "@opencode-ai/plugin";
 import type { Logger } from "./log.js";
-import { describeModel, isDeepseekModel, modelIdentity } from "./models.js";
+import { describeModel, isDeepseekModel, isStrictCompatible, modelIdentity } from "./models.js";
 import type { SessionRegistry } from "./registry.js";
 import type { BlockHashes, ResolvedOptions } from "./types.js";
 
@@ -282,8 +282,8 @@ export function createSystemTransform(deps: FreezeDeps): NonNullable<Hooks["expe
     session.requestModel = identity;
     registry.activate(session, identity);
 
-    if (options.mode !== "strict") {
-      if (options.mode === "safe") stabilizeGeneratedSkills(system);
+    if (options.mode !== "strict" || !isStrictCompatible(identity, options)) {
+      if (options.mode !== "observe") stabilizeGeneratedSkills(system);
       const next = hashBlocks(scanBlocks(system), observedDate);
       const promptHash = hashText(JSON.stringify(system));
       if (session.promptHash && session.promptHash !== promptHash && session.stats) {

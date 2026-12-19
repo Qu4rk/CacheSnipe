@@ -7,6 +7,11 @@
  * deeply are narrowed with the guards below.
  */
 
+/** OpenCode session IDs are path components, never paths. */
+export function isValidSessionID(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 200 && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 /** DeepSeek pricing for one model, in USD per 1M tokens. */
@@ -18,13 +23,20 @@ export type ModelPrice = {
   origin: "models.json" | "fallback" | "deepseek";
 };
 
+/** Presence bits describe fields the host actually supplied, including measured zeroes. */
+export const REPORTED = { input: 1, output: 2, reasoning: 4, cacheRead: 8, cacheWrite: 16, cost: 32 } as const;
+export type UsageCoverage = { -readonly [K in keyof typeof REPORTED]: "complete" | "partial" | "unavailable" };
+
 /** Token accounting for a single assistant message (cumulative across its steps). */
 export type Usage = {
   messageID: string;
   sessionID: string;
   modelID: string;
   providerID: string;
+  variant?: string;
+  kind?: "message" | "step";
   requestAt?: number;
+  reportedMask?: number;
   input: number;
   output: number;
   reasoning: number;
@@ -38,7 +50,7 @@ export type Usage = {
 
 export type UsageFields = Omit<
   Usage,
-  "messageID" | "sessionID" | "modelID" | "providerID" | "requestAt" | "completed" | "errored"
+  "messageID" | "sessionID" | "modelID" | "providerID" | "variant" | "kind" | "requestAt" | "reportedMask" | "completed" | "errored"
 >;
 
 export const ZERO_USAGE: UsageFields = {
@@ -60,6 +72,9 @@ export const MAX_HISTORY_POINTS = 200;
 /** One request's worth of cache accounting, used for the trend chart. */
 export type TurnPoint = {
   turn: number;
+  messageID?: string;
+  reportedMask?: number;
+  boundary?: "compaction" | "route-switch";
   at: number;
   requestAt?: number;
   route?: ModelIdentity;
@@ -67,7 +82,18 @@ export type TurnPoint = {
   missInput: number;
   output: number;
   cost: number;
-  hitRate: number;
+  hitRate: number | null;
+};
+
+export type UsageSegment = UsageFields & {
+  providerID: string;
+  modelID: string;
+  variant?: string;
+  firstTurn: number;
+  lastTurn: number;
+  boundary?: "compaction" | "route-switch";
+  turns: number;
+  coverage: UsageCoverage;
 };
 
 /** Which discovered prompt sections we hash, so a bust can be attributed. */
@@ -97,6 +123,14 @@ export type SessionStats = {
   updatedAt: number;
   /** Assistant messages observed (the unit the hit-rate target is measured in). */
   turns: number;
+  /** Legacy observations awaiting evidence before they can be added safely. */
+  accountingUnresolved?: number;
+  unidentifiedCompactions?: number;
+  conflictingSteps?: number;
+  unmatchedSteps?: number;
+  pendingCompaction?: boolean;
+  coverage?: UsageCoverage;
+  segments?: UsageSegment[];
   /** Model requests observed by the prefix guard. */
   requests: number;
   cacheRead: number;
@@ -122,6 +156,7 @@ export type SessionStats = {
 export type ModelIdentity = {
   providerID: string;
   modelID: string;
+  variant?: string;
 };
 
 /** One message in the prompt prefix, identified by content hash. */

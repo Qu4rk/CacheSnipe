@@ -22,6 +22,7 @@ export function tempContext(name = "cachesnipe", existingDir?: string) {
     store,
     registry,
     cleanup: (): void => {
+      store.close();
       if (!existingDir) rmSync(dir, { recursive: true, force: true });
     },
   };

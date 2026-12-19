@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Logger } from "./log.js";
+import { UsageLedger, type UsageObservation, type UsageTotals } from "./usage-ledger.js";
 import { loadPriceTable, type PriceTable } from "./prices.js";
 import { renderGraph, renderSummary, type ConfigSnapshot } from "./render.js";
-import { MAX_HISTORY_POINTS, type SessionStats } from "./types.js";
+import { MAX_HISTORY_POINTS, isValidSessionID, type SessionStats, type Usage } from "./types.js";
 
 /**
  * On-disk stats store.
@@ -52,6 +53,15 @@ function writeAtomic(file: string, contents: string): void {
   renameSync(tmp, file);
 }
 
+function mergeHistory(a: SessionStats["history"], b: SessionStats["history"]): SessionStats["history"] {
+  const points = new Map<number, SessionStats["history"][number]>();
+  for (const point of [...a, ...b]) {
+    const existing = points.get(point.turn);
+    if (!existing || point.at > existing.at) points.set(point.turn, point);
+  }
+  return [...points.values()].sort((left, right) => left.turn - right.turn).slice(-MAX_HISTORY_POINTS);
+}
+
 export function mergeSessions(a: SessionStats, b: SessionStats): SessionStats {
   // Used when two plugin instances observed the same session id (possible after
   // a workspace is opened twice): keep the larger counter for each field.
@@ -72,49 +82,10 @@ export function mergeSessions(a: SessionStats, b: SessionStats): SessionStats {
     systemPromptBreaks: pick(a.systemPromptBreaks, b.systemPromptBreaks),
     rewinds: pick(a.rewinds, b.rewinds),
     compactions: pick(a.compactions, b.compactions),
-    history: a.history.length >= b.history.length ? a.history : b.history,
+    history: mergeHistory(a.history, b.history),
     notes: a.notes.length >= b.notes.length ? a.notes : b.notes,
     milestones: a.milestones.length >= b.milestones.length ? a.milestones : b.milestones,
   };
-}
-
-/**
- * Repairs legacy records in place. Older builds counted aborted (zero-usage)
- * assistant messages as turns, so `turns` could exceed the number of history
- * points by one or more phantom turns. Healing applies the inverse operation:
- * drop trailing all-zero history points, then align `turns` with the remaining
- * history (only when it fits, so a history capped at MAX_HISTORY_POINTS is left
- * alone). Everything else is left untouched — the numbers came from the provider.
- */
-function healSession(stats: SessionStats, logger: Logger, label: string): SessionStats {
-  try {
-    let healed = false;
-    while (stats.history.length > 0) {
-      const last = stats.history[stats.history.length - 1];
-      if (!last) break;
-      const total = last.cacheRead + last.missInput + last.output + last.cost;
-      if (total !== 0) break;
-      stats.history.pop();
-      healed = true;
-    }
-    if (
-      stats.turns > stats.history.length &&
-      stats.history.length < MAX_HISTORY_POINTS &&
-      Number.isInteger(stats.turns)
-    ) {
-      stats.turns = stats.history.length;
-      healed = true;
-    }
-    if (healed) {
-      stats.notes = stats.notes ?? [];
-      stats.notes.push(`record healed on ${new Date().toISOString().slice(0, 10)}: trailing zero-usage turn(s) from an older build removed and turns re-aligned with history`);
-      logger.info("healed legacy session record", { session: label, turns: stats.turns, history: stats.history.length });
-    }
-    return stats;
-  } catch {
-    // A record odd enough to throw here is left exactly as it was.
-    return stats;
-  }
 }
 
 export class StatsStore {
@@ -122,9 +93,13 @@ export class StatsStore {
   private readonly logger: Logger;
   private readonly retentionDays: number;
   private priceTable: PriceTable | undefined;
+  private usageLedger: UsageLedger | undefined;
   private readonly inMemory = new Map<string, SessionStats>();
+  private readonly persistedBaselines = new Map<string, SessionStats>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingFlush = new Set<string>();
+  private derivedPending = false;
+  private pendingCompactionConsumption = new Set<string>();
   /**
    * The session whose stats were written most recently. `summary.txt` and
    * `graph.txt` are shared files, so without this the renderer had no session to
@@ -145,18 +120,98 @@ export class StatsStore {
     }
   }
 
+  private ledger(create = false): UsageLedger | undefined {
+    if (!this.usageLedger && (create || existsSync(join(this.paths.dir, "usage.sqlite")))) {
+      this.usageLedger = new UsageLedger(this.paths.dir);
+    }
+    return this.usageLedger;
+  }
+
+  private applyUsage(stats: SessionStats, totals: UsageTotals | undefined, unresolved: number): void {
+    if (this.usageLedger?.archiveUnexpectedLegacyHistory(stats.sessionID, stats.history)) unresolved += 1;
+    stats.compactions = this.usageLedger?.compactionCount(stats.sessionID) ?? stats.compactions;
+    stats.unidentifiedCompactions = this.usageLedger?.unidentifiedCompactions(stats.sessionID) ?? stats.unidentifiedCompactions;
+    stats.conflictingSteps = this.usageLedger?.conflictingStepCount(stats.sessionID) ?? stats.conflictingSteps;
+    stats.unmatchedSteps = this.usageLedger?.unmatchedStepCount(stats.sessionID) ?? stats.unmatchedSteps;
+    stats.pendingCompaction = this.usageLedger?.pendingCompaction(stats.sessionID) ?? stats.pendingCompaction;
+    if (!totals) return;
+    stats.missInput = totals.input;
+    stats.output = totals.output;
+    stats.reasoning = totals.reasoning;
+    stats.cacheRead = totals.cacheRead;
+    stats.cacheWrite = totals.cacheWrite;
+    stats.cost = totals.cost;
+    stats.turns = totals.turns;
+    stats.accountingUnresolved = unresolved;
+    stats.coverage = this.usageLedger?.coverage(stats.sessionID);
+    stats.segments = this.usageLedger?.segments(stats.sessionID);
+    const authoritative = this.usageLedger?.completedHistory(stats.sessionID) ?? [];
+    const previous = new Map(stats.history.filter((point) => point.messageID).map((point) => [point.messageID, point]));
+    const corrected = authoritative.map((point) => {
+      const old = previous.get(point.messageID);
+      return old ? { ...point, at: old.at } : point;
+    });
+    const replaced = new Set(corrected.map((point) => point.messageID));
+    const verifiedLegacy = this.usageLedger?.verifiedLegacyHistory(stats.sessionID);
+    stats.history = verifiedLegacy === undefined
+      ? mergeHistory(stats.history.filter((point) => !point.messageID || !replaced.has(point.messageID)), corrected)
+      : mergeHistory(verifiedLegacy, corrected);
+    const boundaries = new Map((stats.segments ?? []).filter((segment) => segment.boundary).map((segment) => [segment.firstTurn, segment.boundary]));
+    stats.history = stats.history.map((point) => {
+      const boundary = boundaries.get(point.turn);
+      const { boundary: _old, ...rest } = point;
+      return boundary ? { ...rest, boundary } : rest;
+    });
+  }
+
+  recordUsage(usage: Usage, stats: SessionStats): UsageObservation {
+    const hasLegacyUsage = [stats.turns, stats.missInput, stats.output, stats.reasoning,
+      stats.cacheRead, stats.cacheWrite, stats.cost].some((value) => value > 0);
+    const baseline = hasLegacyUsage ? {
+      cutoff: stats.updatedAt, input: stats.missInput, output: stats.output, reasoning: stats.reasoning,
+      cacheRead: stats.cacheRead, cacheWrite: stats.cacheWrite, cost: stats.cost, turns: stats.turns,
+    } : undefined;
+    const ledger = this.ledger(true)!;
+    const result = ledger.recordDetailed(usage, baseline, JSON.stringify(stats));
+    stats.coverage = ledger.coverage(usage.sessionID);
+    stats.conflictingSteps = ledger.conflictingStepCount(usage.sessionID);
+    stats.unmatchedSteps = ledger.unmatchedStepCount(usage.sessionID, usage.kind === "step" ? usage.messageID : undefined);
+    stats.segments = ledger.segments(usage.sessionID);
+    return result;
+  }
+
+  recordCompaction(stats: SessionStats, eventID: string, reliable: boolean): { count: number; added: boolean } {
+    return this.ledger(true)!.recordCompaction(stats.sessionID, eventID, reliable, stats.compactions, stats.turns, JSON.stringify(stats));
+  }
+
+  private refreshUsage(stats: SessionStats): void {
+    this.ledger()?.withSnapshot(stats.sessionID, (totals, unresolved) => this.applyUsage(stats, totals, unresolved));
+  }
+
+  close(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    this.usageLedger?.close();
+    this.usageLedger = undefined;
+  }
+
   prices(): PriceTable {
     this.priceTable ??= loadPriceTable();
     return this.priceTable;
   }
 
   read(sessionID: string): SessionStats | undefined {
+    if (!isValidSessionID(sessionID)) throw new Error("Invalid session ID");
     if (this.inMemory.has(sessionID)) return this.inMemory.get(sessionID);
     const file = join(this.paths.sessions, `${sessionID}.json`);
-    if (!existsSync(file)) return undefined;
     try {
-      const parsed = healSession(JSON.parse(readFileSync(file, "utf8")) as SessionStats, this.logger, sessionID);
+      const raw = existsSync(file) ? readFileSync(file, "utf8") : this.ledger()?.metadata(sessionID);
+      if (raw === undefined) return undefined;
+      const parsed = JSON.parse(raw) as SessionStats;
+      if (parsed.sessionID !== sessionID) throw new Error("Session record identity mismatch");
+      this.refreshUsage(parsed);
       this.inMemory.set(sessionID, parsed);
+      this.persistedBaselines.set(sessionID, JSON.parse(JSON.stringify(parsed)) as SessionStats);
       return parsed;
     } catch (error) {
       this.logger.warn("could not read session stats", { sessionID, error: String(error) });
@@ -166,12 +221,20 @@ export class StatsStore {
 
   /** Registers a session record in memory (call `markDirty` to schedule the write). */
   put(stats: SessionStats): void {
+    if (!isValidSessionID(stats.sessionID)) throw new Error("Invalid session ID");
     const existing = this.inMemory.get(stats.sessionID);
+    if (!existing && !this.persistedBaselines.has(stats.sessionID)) {
+      this.persistedBaselines.set(stats.sessionID, JSON.parse(JSON.stringify(stats)) as SessionStats);
+    }
     this.inMemory.set(stats.sessionID, existing ? mergeSessions(stats, existing) : stats);
   }
 
   markDirty(sessionID: string, delayMs = 1200): void {
     this.pendingFlush.add(sessionID);
+    this.scheduleFlush(delayMs);
+  }
+
+  private scheduleFlush(delayMs = 1200): void {
     this.flushTimer ??= setTimeout(() => {
       this.flushTimer = undefined;
       this.flush();
@@ -180,28 +243,66 @@ export class StatsStore {
     this.flushTimer.unref?.();
   }
 
-  flush(sessionID?: string): void {
+  flush(sessionID?: string, consumeCompaction = false): boolean {
+    if (sessionID !== undefined && !isValidSessionID(sessionID)) throw new Error("Invalid session ID");
+    if (consumeCompaction && sessionID) this.pendingCompactionConsumption.add(sessionID);
     const ids = sessionID ? [sessionID] : [...this.pendingFlush];
     let lastWritten: SessionStats | undefined;
+    let failed = false;
     for (const id of ids) {
       const stats = this.inMemory.get(id);
       if (!stats) {
         this.pendingFlush.delete(id);
+        failed = true;
         continue;
       }
       try {
-        stats.updatedAt = Date.now();
-        writeAtomic(join(this.paths.sessions, `${id}.json`), `${JSON.stringify(stats, null, 2)}\n`);
+        // Establish the shared lock before the first session file is written.
+        const ledger = this.ledger(true)!;
+        const draft = structuredClone(stats);
+        const write = (totals: UsageTotals | undefined, unresolved: number): void => {
+          // Preserve unflushed history before any merge keyed by turn can discard it.
+          if (ledger.archiveUnexpectedLegacyHistory(id, draft.history)) unresolved += 1;
+          const file = join(this.paths.sessions, `${id}.json`);
+          if (existsSync(file)) {
+            try {
+              const disk = JSON.parse(readFileSync(file, "utf8")) as SessionStats;
+              const merged = mergeSessions(draft, disk);
+              const baseline = this.persistedBaselines.get(id);
+              // Retain a newer on-disk value when this process has not edited
+              // that field since its last read/write. Local edits still win.
+              if (baseline) {
+                for (const field of ["directory", "promptHash", "chain", "blocks", "frozenDate", "frozenCwd", "frozenBlocks"] as const) {
+                  if (JSON.stringify(draft[field]) === JSON.stringify(baseline[field])) {
+                    Object.assign(merged, { [field]: disk[field] });
+                  }
+                }
+              }
+              Object.assign(draft, merged);
+            } catch { /* Preserve the in-memory record when the old file is unreadable. */ }
+          }
+          if (this.pendingCompactionConsumption.has(id)) ledger?.consumeCompactions(id);
+          this.applyUsage(draft, totals, unresolved);
+          draft.updatedAt = Date.now();
+          writeAtomic(file, `${JSON.stringify(draft, null, 2)}\n`);
+          this.usageLedger?.updateMetadata(id, JSON.stringify(draft));
+        };
+        ledger.withSnapshot(id, write);
+        Object.assign(stats, draft);
+        this.persistedBaselines.set(id, JSON.parse(JSON.stringify(draft)) as SessionStats);
         this.pendingFlush.delete(id);
+        this.pendingCompactionConsumption.delete(id);
         lastWritten = stats;
       } catch (error) {
-        this.pendingFlush.add(id);
+        failed = true;
+        this.markDirty(id);
         this.logger.warn("could not write session stats", { sessionID: id, error: String(error) });
       }
     }
     // A failed write must not blank the report: keep showing the previous session.
     if (lastWritten) this.lastActive = lastWritten;
-    if (ids.length > 0) this.writeDerived(lastWritten ?? this.lastActive);
+    if (ids.length > 0 || this.derivedPending) this.writeDerived(lastWritten ?? this.lastActive);
+    return !failed;
   }
 
   flushAll(): void {
@@ -220,10 +321,19 @@ export class StatsStore {
     for (const name of names) {
       const file = join(this.paths.sessions, name);
       try {
-        out.push(healSession(JSON.parse(readFileSync(file, "utf8")) as SessionStats, this.logger, name));
+        const stats = JSON.parse(readFileSync(file, "utf8")) as SessionStats;
+        if (!isValidSessionID(stats.sessionID) || name !== `${stats.sessionID}.json`) continue;
+        this.refreshUsage(stats);
+        out.push(stats);
       } catch {
         // Corrupt record: skip it rather than failing the whole report.
       }
+    }
+    const known = new Set(out.map((session) => session.sessionID));
+    for (const id of this.ledger()?.sessionIDs() ?? []) {
+      if (!isValidSessionID(id) || known.has(id)) continue;
+      const restored = this.read(id);
+      if (restored) out.push(restored);
     }
     return out;
   }
@@ -234,32 +344,38 @@ export class StatsStore {
    * session instead of the placeholder.
    */
   writeDerived(current: SessionStats | undefined = this.lastActive): void {
-    const sessions = this.list();
-    // In-memory state is fresher than disk for the session being reported on.
-    const merged = sessions.map((session) => {
-      const live = this.inMemory.get(session.sessionID);
-      return live ? mergeSessions(session, live) : session;
-    });
-    if (current) {
-      const existing = merged.find((session) => session.sessionID === current.sessionID);
-      if (existing) Object.assign(existing, current);
-      else merged.push(current);
-    }
-
-    const config = this.readConfig();
     try {
-      writeAtomic(this.paths.aggregate, `${JSON.stringify(merged, null, 2)}\n`);
+      this.ledger(true)!.withGlobalSnapshot(() => {
+        const sessions = this.list();
+        const merged = sessions.map((session) => {
+          const live = this.inMemory.get(session.sessionID);
+          // Archive any unflushed legacy history before turn-key merging can
+          // hide a point that collides with the on-disk snapshot.
+          const liveCopy = live ? structuredClone(live) : undefined;
+          if (liveCopy) this.refreshUsage(liveCopy);
+          const combined = liveCopy ? mergeSessions(session, liveCopy) : session;
+          // Reapply verified history after merging any stale live snapshot.
+          this.refreshUsage(combined);
+          return combined;
+        });
+        if (current) {
+          const currentCopy = structuredClone(current);
+          this.refreshUsage(currentCopy);
+          const existing = merged.find((session) => session.sessionID === currentCopy.sessionID);
+          if (existing) Object.assign(existing, currentCopy);
+          else merged.push(currentCopy);
+          current = currentCopy;
+        }
+        const config = this.readConfig();
+        writeAtomic(this.paths.aggregate, `${JSON.stringify(merged, null, 2)}\n`);
+        writeAtomic(this.paths.summary, renderSummary({ current, sessions: merged, priceTable: this.prices(), config, unmatchedSteps: this.ledger()?.unmatchedStepCount() ?? 0 }));
+        writeAtomic(this.paths.graph, renderGraph({ current, sessions: merged, priceTable: this.prices() }));
+      });
+      this.derivedPending = false;
     } catch (error) {
-      this.logger.warn("could not write aggregate.json", { error: String(error) });
-    }
-    try {
-      writeAtomic(
-        this.paths.summary,
-        renderSummary({ current, sessions: merged, priceTable: this.prices(), config }),
-      );
-      writeAtomic(this.paths.graph, renderGraph({ current, sessions: merged, priceTable: this.prices() }));
-    } catch (error) {
-      this.logger.warn("could not write rendered reports", { error: String(error) });
+      this.derivedPending = true;
+      this.scheduleFlush();
+      this.logger.warn("could not write derived reports; retry scheduled", { error: String(error) });
     }
   }
 
@@ -294,14 +410,40 @@ export class StatsStore {
       const file = join(this.paths.sessions, name);
       try {
         const stats = JSON.parse(readFileSync(file, "utf8")) as SessionStats;
+        if (!isValidSessionID(stats.sessionID) || name !== `${stats.sessionID}.json`) continue;
         const stamp = stats.updatedAt || statSync(file).mtimeMs;
         if (stamp < cutoff) {
-          rmSync(file);
-          this.inMemory.delete(stats.sessionID);
-          removed += 1;
+          const ledger = this.ledger();
+          const deleted = ledger ? ledger.pruneSession(stats.sessionID, cutoff, () => rmSync(file)) : (rmSync(file), true);
+          if (deleted) {
+            this.inMemory.delete(stats.sessionID);
+            removed += 1;
+          }
         }
       } catch {
         // Unreadable record: leave it alone.
+      }
+    }
+    const ledger = this.ledger();
+    if (ledger) {
+      try { ledger.pruneOrphanSteps(cutoff); } catch (error) {
+        this.logger.warn("could not prune old unmatched steps", { error: String(error) });
+      }
+      for (const id of ledger.sessionIDs()) {
+        if (!isValidSessionID(id)) continue;
+        const file = join(this.paths.sessions, `${id}.json`);
+        if (existsSync(file)) continue;
+        try {
+          const raw = ledger.metadata(id);
+          if (!raw) continue;
+          const stats = JSON.parse(raw) as SessionStats;
+          if (stats.updatedAt < cutoff && ledger.pruneSession(id, cutoff, () => {})) {
+            this.inMemory.delete(id);
+            removed += 1;
+          }
+        } catch {
+          // Keep an unreadable ledger snapshot for manual recovery.
+        }
       }
     }
     if (removed > 0) this.writeDerived();

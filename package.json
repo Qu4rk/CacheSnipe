@@ -29,7 +29,9 @@
     "wirecheck": "npm run build && node scripts/wire-check.mjs",
     "wirecheck:v2": "npm run build && node scripts/wire-check-v2.mjs",
     "patch-config": "node scripts/patch-config.mjs",
-    "install-plugin": "./install.sh --yes"
+    "install-plugin": "./install.sh --yes",
+    "reconcile": "npm run build && node scripts/reconcile.mjs",
+    "hostcheck:v2": "npm run build && python3 scripts/hostcheck-v2.py"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.31",

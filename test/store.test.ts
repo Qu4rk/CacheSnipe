@@ -22,6 +22,7 @@ function sampleStats(overrides: Partial<SessionStats> = {}): SessionStats {
     createdAt: now,
     updatedAt: now,
     turns: 3,
+    coverage: { input: "complete", output: "complete", reasoning: "complete", cacheRead: "complete", cacheWrite: "complete", cost: "complete" },
     requests: 3,
     cacheRead: 27_000,
     cacheWrite: 0,
@@ -36,9 +37,9 @@ function sampleStats(overrides: Partial<SessionStats> = {}): SessionStats {
     promptHash: "abcdef0123456789",
     blocks: { date: "1111111111111111", env: "2222222222222222", skills: "3333333333333333" },
     history: [
-      { turn: 1, at: now, cacheRead: 0, missInput: 1_000, output: 200, cost: 0.002, hitRate: 0 },
-      { turn: 2, at: now, cacheRead: 9_000, missInput: 1_000, output: 150, cost: 0.004, hitRate: 0.9 },
-      { turn: 3, at: now, cacheRead: 18_000, missInput: 1_000, output: 150, cost: 0.004, hitRate: 0.947 },
+      { turn: 1, at: now, reportedMask: 63, cacheRead: 0, missInput: 1_000, output: 200, cost: 0.002, hitRate: 0 },
+      { turn: 2, at: now, reportedMask: 63, cacheRead: 9_000, missInput: 1_000, output: 150, cost: 0.004, hitRate: 0.9 },
+      { turn: 3, at: now, reportedMask: 63, cacheRead: 18_000, missInput: 1_000, output: 150, cost: 0.004, hitRate: 0.947 },
     ],
     milestones: [0.5, 0.8, 0.9],
     notes: ["turn 1 cold start (nothing to cache yet)"],
@@ -276,12 +277,14 @@ test("graph rendering handles an empty history", () => {
   assert.ok(graph.includes("none yet"));
 });
 
-test("reading heals a legacy record: trailing zero point popped, turns re-aligned", () => {
+test("reading preserves legacy zero-looking points without evidence of a phantom turn", () => {
   const ctx = tempContext();
   try {
     const paths = storePaths(ctx.dir);
     const legacy = sampleStats({
       turns: 4,
+      reasoning: 0,
+      cacheWrite: 0,
       history: [
         ...sampleStats().history,
         { turn: 4, at: Date.now(), cacheRead: 0, missInput: 0, output: 0, cost: 0, hitRate: 0 },
@@ -290,15 +293,14 @@ test("reading heals a legacy record: trailing zero point popped, turns re-aligne
     writeFileSync(join(paths.sessions, "ses_sample.json"), `${JSON.stringify(legacy, null, 2)}\n`);
 
     const healed = ctx.store.read("ses_sample");
-    assert.equal(healed?.turns, 3, "phantom turn removed");
-    assert.equal(healed?.history.length, 3, "trailing zero-usage point dropped");
-    assert.ok(healed?.notes.some((note: string) => note.includes("healed")), "healing is visible in the notes");
+    assert.equal(healed?.turns, 4);
+    assert.equal(healed?.history.length, 4);
+    assert.ok(!healed?.notes.some((note: string) => note.includes("healed")));
     // The totals the provider reported are untouched.
     assert.equal(healed?.cacheRead, 27_000);
 
-    // Re-reading must not add a second heal note.
     const again = ctx.store.read("ses_sample");
-    assert.equal(again?.notes.filter((note: string) => note.includes("healed")).length, 1);
+    assert.equal(again?.turns, 4);
   } finally {
     ctx.cleanup();
   }
@@ -368,4 +370,71 @@ test("the summary quotes each cached turn at its own route's price", () => {
   assert.match(summary(), /est\. read discount    \$0\.7850/);
   stats.history.shift();
   assert.match(summary(), /unavailable \(incomplete history\)/);
+});
+
+test("legacy records with partial history retain their turn counts", () => {
+  const ctx = tempContext();
+  try {
+    const record = sampleStats({ turns: 27, history: [] });
+    writeFileSync(join(ctx.dir, "sessions", "ses_sample.json"), JSON.stringify(record));
+    assert.equal(ctx.store.read("ses_sample")?.turns, 27);
+  } finally { ctx.cleanup(); }
+});
+
+test("legacy healing preserves a zero-looking point when omitted counters may contain usage", () => {
+  const ctx = tempContext();
+  try {
+    const now = Date.now();
+    const record = sampleStats({ turns: 1, reasoning: 20, cacheWrite: 0, history: [
+      { turn: 1, at: now, cacheRead: 0, missInput: 0, output: 0, cost: 0, hitRate: 0 },
+    ] });
+    writeFileSync(join(ctx.dir, "sessions", "ses_sample.json"), JSON.stringify(record));
+    const restored = ctx.store.read("ses_sample");
+    assert.equal(restored?.turns, 1);
+    assert.equal(restored?.history.length, 1);
+    assert.equal(restored?.reasoning, 20);
+  } finally { ctx.cleanup(); }
+});
+
+test("stale session snapshots preserve newer prompt state while later local edits survive", () => {
+  const ctx = tempContext();
+  const a = new StatsStore({ dir: ctx.dir, logger: ctx.logger });
+  const b = new StatsStore({ dir: ctx.dir, logger: ctx.logger });
+  try {
+    ctx.store.put(sampleStats({ promptHash: "old", chain: ["old"] }));
+    ctx.store.flushAll();
+    const first = a.read("ses_sample")!;
+    const stale = b.read("ses_sample")!;
+    first.promptHash = "new"; first.chain = ["new"];
+    a.put(first); a.flushAll();
+    b.put(stale); b.flushAll();
+    let disk = JSON.parse(readFileSync(join(ctx.dir, "sessions", "ses_sample.json"), "utf8"));
+    assert.equal(disk.promptHash, "new");
+    assert.deepEqual(disk.chain, ["new"]);
+    const later = b.read("ses_sample")!;
+    later.promptHash = "later"; later.chain = ["later"];
+    b.put(later); b.flushAll();
+    disk = JSON.parse(readFileSync(join(ctx.dir, "sessions", "ses_sample.json"), "utf8"));
+    assert.equal(disk.promptHash, "later");
+    assert.deepEqual(disk.chain, ["later"]);
+  } finally { a.close(); b.close(); ctx.cleanup(); }
+});
+
+test("concurrent first-session snapshots preserve newer state and accept local edits", () => {
+  const ctx = tempContext();
+  const other = tempContext("other", ctx.dir);
+  try {
+    const a = ctx.registry.activate(ctx.registry.observe("ses_new"), { providerID: "deepseek", modelID: "deepseek-flash" });
+    const b = other.registry.activate(other.registry.observe("ses_new"), { providerID: "deepseek", modelID: "deepseek-flash" });
+    a.promptHash = "new"; a.chain = ["new"];
+    ctx.store.put(a); ctx.store.flushAll();
+    other.store.put(b); other.store.flushAll();
+    let disk = JSON.parse(readFileSync(join(ctx.dir, "sessions", "ses_new.json"), "utf8"));
+    assert.equal(disk.promptHash, "new"); assert.deepEqual(disk.chain, ["new"]);
+    const current = other.store.read("ses_new")!;
+    current.promptHash = "later"; current.chain = ["later"];
+    other.store.put(current); other.store.flushAll();
+    disk = JSON.parse(readFileSync(join(ctx.dir, "sessions", "ses_new.json"), "utf8"));
+    assert.equal(disk.promptHash, "later"); assert.deepEqual(disk.chain, ["later"]);
+  } finally { other.cleanup(); ctx.cleanup(); }
 });

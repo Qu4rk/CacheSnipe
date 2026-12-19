@@ -1,0 +1,11 @@
+# Implementation evidence, revision 2
+
+Product comparison base: 4bec795e785706e01bd2afae98954f724979817b. Product delta is uncommitted and includes new files; inspect git status and untracked files as well as git diff. Coordination files are not product changes.
+
+Implemented a transactional Node/Bun SQLite ledger, durable message/step identities, V2 start/end retention and conservative pairing, route/model/variant and compaction segments, coverage masks, conflict quarantine, retry handling, legacy checkpoint import with source identifiers and read-only structured inspection, retention protection for unresolved data, and session-ID validation. Prompt transforms remain scoped separately from telemetry. Revision 2 explicitly preserves ambiguity when legacy aggregates lack identities; it does not claim to reconstruct unknowable historical attribution. V2 unmatched or conflicting events remain visible and retained, not silently attributed.
+
+Author reviewed the accounting data flow, constructor/migrations, telemetry, V2 adapter, reports, reconciliation CLI, guard and tests, and added regression coverage for issues found: path traversal, missing fields in partial updates, incomplete aggregate reports, billed failed requests, unresolved retention, conflicting replay, overlapping V2 starts and compaction-consumption retry. This is not a substitute for independent review. Particular risks for review: SQLite/file crash atomicity, session metadata merges, lifecycle and queue retry behavior, V2 identity pairing, migration from partially populated schemas, and untrusted input handling.
+
+Fresh checks on this tree: npm test 142 passed, npm run typecheck exit 0, npm run wirecheck 40 passed, npm run wirecheck:v2 passed, npm run hostcheck:v2 -- --binary <installed V2 executable> passed against 2 loopback-only requests on OpenCode v2.6.3, git diff --check exit 0. V1 host ledger/plugin was exercised in a temporary Bun 1.3.14 host probe earlier; a full V1 loopback host attempt on this revision timed out before any model request and is NOT verified. No paid model requests were made.
+
+This review is for the accounting milestone, not the entire user's release goal. CLI/commands, benchmarks, CI, README skill, repository description, push and prerelease still need separate work and integration review after this milestone.

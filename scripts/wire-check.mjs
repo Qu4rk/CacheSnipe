@@ -146,15 +146,18 @@ async function main() {
   });
 
   // ------------------------------------------------- act: non-DeepSeek control
-  section("non-DeepSeek session is untouched (criterion 1)");
+  section("non-DeepSeek prompt is unchanged and usage is observed");
   const otherSystem = [promptWithDate("Mon Sep 14 2026")];
   await transform({ model: otherModel, sessionID: otherSession }, { system: otherSystem });
   await messagesTransform({}, { messages: [message("m1", "user", "hello", otherSession)] });
   check("an OpenRouter/Claude prompt is not rewritten", otherSystem[0].includes("Mon Sep 14 2026"));
-  checkAfter("no stats file is created for it", () => ({
-    ok: !existsSync(join(statsDir, "sessions", `${otherSession}.json`)),
-    detail: `${otherSession}.json absent`,
-  }));
+  checkAfter("OpenRouter usage is recorded without rewriting its prompt", () => {
+    const file = join(statsDir, "sessions", `${otherSession}.json`);
+    if (!existsSync(file)) return { ok: false, detail: "session file missing" };
+    const stats = JSON.parse(readFileSync(file, "utf8"));
+    return { ok: stats.providerID === "openrouter" && stats.missInput === 999 && stats.turns === 1,
+      detail: `route=${stats.providerID}/${stats.modelID}, input=${stats.missInput}` };
+  });
 
   // -------------------------------------------------------------- act: L0 freeze
   section("safe mode preserves the current date");
@@ -262,7 +265,7 @@ async function main() {
       },
     });
   }
-  // A non-DeepSeek assistant message must be ignored entirely.
+  // Other routes contribute telemetry without activating prompt transforms.
   await emit({
     event: {
       type: "message.updated",

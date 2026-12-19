@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { Hooks } from "@opencode-ai/plugin";
 import { chainOf, classify, createMessagesTransform, isPrefixOf, messageHash, projectParts } from "../src/guard.js";
+import { createEventHandler } from "../src/telemetry.js";
+import { resolveOptions } from "../src/plugin.js";
 import { systemPrompt, tempContext, textMessage, toolMessage } from "../src/testkit.js";
 
 type MessagesTransform = NonNullable<Hooks["experimental.chat.messages.transform"]>;
@@ -144,4 +146,61 @@ test("system prompts are irrelevant to the guard's chain", () => {
   const prompts = systemPrompt({ date: "Wed Sep 16 2026" });
   assert.ok(prompts.length > 0);
   assert.equal(chainOf([textMessage({ sessionID: SESSION, role: "user", text: "hi" })]).length, 1);
+});
+
+test("a completed compaction remains pending across restart until the guard sees the new chain", async () => {
+  const first = tempContext();
+  const second = tempContext("guard-restart", first.dir);
+  try {
+    const run1 = harness(first);
+    const initial = [textMessage({ sessionID: SESSION, role: "user", text: "old" })];
+    await run1(initial);
+    await run1([...initial, textMessage({ sessionID: SESSION, role: "assistant", text: "answer" })]);
+    const telemetry = createEventHandler({ registry: first.registry, logger: first.logger, options: resolveOptions({}) });
+    await telemetry({ event: { type: "session.compacted", properties: { sessionID: SESSION, compactionID: "compact-restart" } } } as unknown as Parameters<NonNullable<Hooks["event"]>>[0]);
+    first.store.flushAll();
+    const run2 = harness(second);
+    assert.equal(second.registry.peek(SESSION)?.pendingCompaction, true);
+    const summary = textMessage({ sessionID: SESSION, role: "user", text: "compacted summary", id: "summary" });
+    await run2([summary]);
+    assert.equal(second.registry.peek(SESSION)?.pendingCompaction, false);
+    // Simulate termination before the normal debounced flush. The consumed
+    // marker and replacement chain must already be persisted together.
+    second.store.close();
+    const third = tempContext("guard-after-consume", first.dir);
+    try {
+      const run3 = harness(third);
+      await run3([summary, textMessage({ sessionID: SESSION, role: "assistant", text: "next" })]);
+      assert.equal(statsOf(third, SESSION).prefixBreaks, 0);
+    } finally { third.cleanup(); }
+  } finally { second.cleanup(); first.cleanup(); }
+});
+
+test("a failed compaction-state flush retries and does not reclassify later changes", async () => {
+  const ctx = tempContext();
+  try {
+    const run = harness(ctx);
+    const old = [textMessage({ sessionID: SESSION, role: "user", text: "old", id: "old" })];
+    await run(old);
+    await run([...old, textMessage({ sessionID: SESSION, role: "assistant", text: "answer", id: "answer" })]);
+    const telemetry = createEventHandler({ registry: ctx.registry, logger: ctx.logger, options: resolveOptions({}) });
+    await telemetry({ event: { type: "session.compacted", properties: { sessionID: SESSION, compactionID: "retry-compaction" } } } as unknown as Parameters<NonNullable<Hooks["event"]>>[0]);
+    ctx.store.flushAll();
+    const sessions = join(ctx.dir, "sessions");
+    const saved = join(ctx.dir, "sessions.saved");
+    renameSync(sessions, saved);
+    writeFileSync(sessions, "blocking file");
+    const summary = textMessage({ sessionID: SESSION, role: "user", text: "summary", id: "summary" });
+    await run([summary]);
+    assert.equal(ctx.registry.peek(SESSION)?.pendingCompaction, false);
+    rmSync(sessions);
+    renameSync(saved, sessions);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const reopened = tempContext("compaction-retry", ctx.dir);
+    try {
+      const restored = reopened.store.read(SESSION);
+      assert.equal(restored?.pendingCompaction, false);
+      assert.deepEqual(restored?.chain, ctx.registry.peek(SESSION)?.chain.map((point) => point.hash));
+    } finally { reopened.cleanup(); }
+  } finally { ctx.cleanup(); }
 });

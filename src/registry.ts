@@ -1,6 +1,6 @@
 import type { Logger } from "./log.js";
 import { mergeSessions, type StatsStore } from "./store.js";
-import { MAX_HISTORY_POINTS, ZERO_USAGE, type BlockHashes, type ChainPoint, type ModelIdentity, type SessionStats, type UsageFields } from "./types.js";
+import { MAX_HISTORY_POINTS, REPORTED, isValidSessionID, type Usage, type BlockHashes, type ChainPoint, type ModelIdentity, type SessionStats, type UsageFields } from "./types.js";
 
 /**
  * Session registry.
@@ -36,16 +36,9 @@ export type ObservedSession = {
   promptHash: string;
   /** Last prefix chain observed by the guard (hashes only). */
   chain: ChainPoint[];
-  /** Cumulative usage per assistant message id, to recover per-update deltas. */
-  usageSeen: Map<string, UsageFields>;
-  turnAccumulator: UsageFields;
-  requestAt?: number | undefined;
-  usageRoute?: ModelIdentity | undefined;
-  turnIndex: number;
+  pendingHistory: Map<string, { usage: UsageFields; turn: number; requestAt?: number; route: ModelIdentity; reportedMask: number; boundary?: "compaction" | "route-switch" }>;
   /** Assistant message ids whose turn already produced a history point. */
   finalized: Set<string>;
-  /** Assistant message ids that have been counted as a turn (delivered usage). */
-  turnCounted: Set<string>;
   pendingCompaction: boolean;
   announcedMilestones: Set<number>;
   announcedBreaks: number;
@@ -55,7 +48,6 @@ export type ObservedSession = {
 
 const MAX_HISTORY = MAX_HISTORY_POINTS;
 const MAX_OBSERVED = 128;
-const MAX_USAGE_SEEN = 400;
 const MAX_CHAIN_PERSISTED = 100;
 
 function freshStats(sessionID: string, directory: string, identity: ModelIdentity | undefined, now: number): SessionStats {
@@ -101,6 +93,7 @@ export class SessionRegistry {
   }
 
   observe(sessionID: string): ObservedSession {
+    if (!isValidSessionID(sessionID)) throw new Error("Invalid session ID");
     const existing = this.observed.get(sessionID);
     if (existing) {
       existing.touchedAt = Date.now();
@@ -119,12 +112,9 @@ export class SessionRegistry {
       blocks: restored?.blocks ?? {},
       promptHash: restored?.promptHash ?? "",
       chain: (restored?.chain ?? []).map((hash) => ({ hash, id: "", role: "" })),
-      usageSeen: new Map(),
-      turnAccumulator: { ...ZERO_USAGE },
-      turnIndex: restored?.turns ?? 0,
+      pendingHistory: new Map(),
       finalized: new Set(),
-      turnCounted: new Set(),
-      pendingCompaction: false,
+      pendingCompaction: restored?.pendingCompaction ?? false,
       announcedMilestones: new Set(restored?.milestones ?? []),
       announcedBreaks: 0,
       announcedPromptBreaks: 0,
@@ -168,6 +158,16 @@ export class SessionRegistry {
     return stats;
   }
 
+  recordUsage(session: ObservedSession, usage: Usage) {
+    if (!session.stats) throw new Error("Cannot record usage for an inactive session");
+    return this.store.recordUsage(usage, session.stats);
+  }
+
+  recordCompaction(session: ObservedSession, eventID: string, reliable: boolean) {
+    if (!session.stats) throw new Error("Cannot record compaction for an inactive session");
+    return this.store.recordCompaction(session.stats, eventID, reliable);
+  }
+
   turn(session: ObservedSession): SessionStats | undefined {
     return session.stats;
   }
@@ -180,38 +180,43 @@ export class SessionRegistry {
     if (stats.notes.length > 40) stats.notes.splice(0, stats.notes.length - 40);
   }
 
-  pushHistory(session: ObservedSession): void {
+  pushHistory(session: ObservedSession, messageID: string): void {
     const stats = session.stats;
-    if (!stats) return;
-    const usage = session.turnAccumulator;
-    // `session.idle` also finalizes, and a turn that produced no usage must not
-    // become a phantom 0% point that drags the warm hit rate down.
-    const total =
-      usage.input + usage.output + usage.reasoning + usage.cacheRead + usage.cacheWrite + usage.cost;
-    if (total <= 0) return;
-    const last = stats.history[stats.history.length - 1];
-    if (last && last.turn >= session.turnIndex) return;
+    const pending = session.pendingHistory.get(messageID);
+    if (!stats || !pending) return;
+    const usage = pending.usage;
+    const total = usage.input + usage.output + usage.reasoning + usage.cacheRead + usage.cacheWrite + usage.cost;
+    if (total <= 0 || pending.turn <= 0) return;
     const denom = usage.cacheRead + usage.input;
-    stats.history.push({
-      turn: session.turnIndex,
-      at: Date.now(),
-      ...(session.requestAt === undefined ? {} : { requestAt: session.requestAt }),
-      ...(session.usageRoute === undefined ? {} : { route: session.usageRoute }),
-      cacheRead: usage.cacheRead,
-      missInput: usage.input,
-      output: usage.output,
-      cost: usage.cost,
-      hitRate: denom === 0 ? 0 : usage.cacheRead / denom,
-    });
+    const point = {
+      turn: pending.turn, messageID, reportedMask: pending.reportedMask, ...(pending.boundary ? { boundary: pending.boundary } : {}), at: Date.now(),
+      ...(pending.requestAt === undefined ? {} : { requestAt: pending.requestAt }),
+      route: pending.route, cacheRead: usage.cacheRead, missInput: usage.input,
+      output: usage.output, cost: usage.cost,
+      hitRate: (pending.reportedMask & (REPORTED.input | REPORTED.cacheRead)) === (REPORTED.input | REPORTED.cacheRead) && denom > 0
+        ? usage.cacheRead / denom : null,
+    };
+    const index = stats.history.findIndex((item) => item.messageID === messageID);
+    if (index === -1) stats.history.push(point);
+    else stats.history[index] = point;
+    stats.history.sort((a, b) => a.turn - b.turn);
     if (stats.history.length > MAX_HISTORY) stats.history.splice(0, stats.history.length - MAX_HISTORY);
-    session.turnAccumulator = { ...ZERO_USAGE };
-    session.requestAt = undefined;
-    session.usageRoute = undefined;
+    session.pendingHistory.delete(messageID);
+  }
+
+  consumeCompaction(session: ObservedSession): void {
+    session.pendingCompaction = false;
+    this.markDirty(session);
+    // A failed disk write keeps the consumption queued for retry. The current
+    // process has already observed the replacement chain and must not treat a
+    // later unrelated divergence as another compaction.
+    this.store.flush(session.sessionID, true);
   }
 
   markDirty(session: ObservedSession): void {
     const stats = session.stats;
     if (!stats) return;
+    stats.pendingCompaction = session.pendingCompaction;
     stats.chain = session.chain.slice(-MAX_CHAIN_PERSISTED).map((point) => point.hash);
     stats.frozenDate = session.frozenDate || stats.frozenDate;
     if (session.frozenCwd) stats.frozenCwd = session.frozenCwd;
@@ -233,19 +238,15 @@ export class SessionRegistry {
     this.store.flushAll();
   }
 
+  writeDerived(): void {
+    this.store.writeDerived();
+  }
+
   /** Sessions we have counted in this process, for the report. */
   activeSessions(): SessionStats[] {
     const out: SessionStats[] = [];
     for (const session of this.observed.values()) if (session.stats) out.push(session.stats);
     return out;
-  }
-
-  rememberUsage(session: ObservedSession, messageID: string, usage: UsageFields): void {
-    session.usageSeen.set(messageID, usage);
-    if (session.usageSeen.size > MAX_USAGE_SEEN) {
-      const oldest = session.usageSeen.keys().next();
-      if (!oldest.done && oldest.value !== undefined) session.usageSeen.delete(oldest.value);
-    }
   }
 
   private evictIfNeeded(): void {

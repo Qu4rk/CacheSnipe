@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type { Hooks } from "@opencode-ai/plugin";
 import type { Logger } from "./log.js";
-import { isDeepseekModel } from "./models.js";
+import { isTelemetryModel } from "./models.js";
 import type { ObservedSession, SessionRegistry } from "./registry.js";
-import { warmHitRate } from "./render.js";
-import { MAX_HISTORY_POINTS, ZERO_USAGE, type ResolvedOptions, type Usage, type UsageFields } from "./types.js";
+import { hasWarmTurn, warmHitRate } from "./render.js";
+import { REPORTED, ZERO_USAGE, type ResolvedOptions, type Usage, type UsageFields } from "./types.js";
 
 /**
   * L1 — telemetry.
@@ -11,9 +12,8 @@ import { MAX_HISTORY_POINTS, ZERO_USAGE, type ResolvedOptions, type Usage, type 
  * Assistant messages carry full accounting (`tokens.cache.read/write`, miss
  * `input`, `reasoning`, `output`, `cost`), and opencode re-emits
  * `message.updated` as each step of a message completes. Numbers are cumulative
- * per message, so deltas are recovered by remembering the last value seen for
- * each message id — that makes multi-step (tool-calling) turns add up correctly
- * instead of double counting.
+ * per message, so the durable ledger stores per-message maxima and derives
+ * deltas transactionally across restarts and concurrent plugin instances.
  *
  * Event delivery is scoped: the plugin's `event` hook only receives events whose
  * `location.directory` matches this plugin instance, so counters here are per
@@ -23,7 +23,7 @@ import { MAX_HISTORY_POINTS, ZERO_USAGE, type ResolvedOptions, type Usage, type 
 export const MILESTONES = [0.5, 0.8, 0.9, 0.95, 0.99];
 
 function num(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -49,11 +49,21 @@ export function readUsage(info: unknown): Usage | undefined {
   if (typeof id !== "string" || typeof sessionID !== "string") return undefined;
   const time = record(message["time"]);
   const requestAt = time?.["created"];
+  const present = (value: unknown): boolean => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const reportedMask = (present(tokens["input"]) ? REPORTED.input : 0) |
+    (present(tokens["output"]) ? REPORTED.output : 0) |
+    (present(tokens["reasoning"]) ? REPORTED.reasoning : 0) |
+    (present(cache["read"]) ? REPORTED.cacheRead : 0) |
+    (present(cache["write"]) ? REPORTED.cacheWrite : 0) |
+    (present(message["cost"]) ? REPORTED.cost : 0);
   return {
     messageID: id,
     sessionID,
+    reportedMask,
+    ...(message["cacheSnipeKind"] === "step" ? { kind: "step" as const } : {}),
     modelID: typeof message["modelID"] === "string" ? message["modelID"] : "",
     providerID: typeof message["providerID"] === "string" ? message["providerID"] : "",
+    ...(typeof message["variant"] === "string" && message["variant"] ? { variant: message["variant"] } : {}),
     ...(typeof requestAt === "number" && Number.isFinite(requestAt) ? { requestAt } : {}),
     input: num(tokens["input"]),
     output: num(tokens["output"]),
@@ -61,7 +71,7 @@ export function readUsage(info: unknown): Usage | undefined {
     cacheRead: num(cache["read"]),
     cacheWrite: num(cache["write"]),
     cost: num(message["cost"]),
-    completed: typeof time?.["completed"] === "number",
+    completed: typeof time?.["completed"] === "number" || errored,
     errored,
   };
 }
@@ -125,15 +135,16 @@ export type TelemetryDeps = {
   onTurn?: (sessionID: string, stats: { turns: number; cacheRead: number; missInput: number; hitRate: number }) => void;
 };
 
-export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["event"]> {
+export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["event"]> & { drain: () => Promise<number> } {
   const { registry, logger, options } = deps;
 
-  const finalizeTurn = (session: ObservedSession): void => {
+  const finalizeTurn = (session: ObservedSession, messageID: string): void => {
     const stats = session.stats;
     if (!stats) return;
-    registry.pushHistory(session);
+    registry.pushHistory(session, messageID);
     const warm = warmHitRate(stats.history);
-    const milestone = reachedMilestone(warm, [...session.announcedMilestones]);
+    const measured = stats.coverage?.cacheRead === "complete" && stats.coverage.input === "complete" && !stats.accountingUnresolved && !stats.conflictingSteps && !stats.unmatchedSteps && hasWarmTurn(stats.history);
+    const milestone = measured ? reachedMilestone(warm, [...session.announcedMilestones]) : undefined;
     if (milestone !== undefined && stats.history.some((point) => point.turn > 1)) {
       for (const threshold of MILESTONES) {
         if (threshold <= milestone) session.announcedMilestones.add(threshold);
@@ -148,7 +159,7 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
       });
       deps.onMilestone?.(session.sessionID, warm, milestone);
     }
-    deps.onTurn?.(session.sessionID, {
+    if (measured) deps.onTurn?.(session.sessionID, {
       turns: stats.turns,
       cacheRead: stats.cacheRead,
       missInput: stats.missInput,
@@ -157,65 +168,99 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
     registry.markDirty(session);
   };
 
-  return async ({ event }): Promise<void> => {
+  type HookInput = Parameters<NonNullable<Hooks["event"]>>[0];
+  const pending: HookInput[] = [];
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<void> | undefined;
+  let draining: Promise<void> | undefined;
+  let retrying = false;
+  let retryFailed = false;
+  let closing = false;
+  const schedule = (): void => {
+    if (retryTimer || closing) return;
+    retryTimer = setTimeout(() => { retryTimer = undefined; void drainQueue(); }, 500);
+    retryTimer.unref?.();
+  };
+  const enqueue = (input: HookInput, failed = false): void => {
+    if (failed && retrying) { pending.unshift(input); retryFailed = true; }
+    else pending.push(input);
+    schedule();
+  };
+  const process: NonNullable<Hooks["event"]> = async (input): Promise<void> => {
+    const { event } = input;
+    const properties = record((event as { properties?: unknown }).properties) ?? {};
     try {
-      const properties = record((event as { properties?: unknown }).properties) ?? {};
       switch ((event as { type?: string }).type) {
         case "message.updated": {
           const usage = readUsage(properties["info"]);
           if (!usage) return;
-          const identity = { providerID: usage.providerID, modelID: usage.modelID };
-          if (!isDeepseekModel(identity, options)) return;
+          const identity = { providerID: usage.providerID, modelID: usage.modelID, ...(usage.variant ? { variant: usage.variant } : {}) };
+          if (!isTelemetryModel(identity, options)) return;
 
           const session = registry.observe(usage.sessionID);
           const stats = registry.activate(session, identity);
-          const seen = session.usageSeen.get(usage.messageID);
-          const next = fieldsOf(usage);
-          const delta = seen ? subtract(seen, next) : next;
-          const newlySeen = !seen;
-          registry.rememberUsage(session, usage.messageID, next);
-
-          if (usage.errored) {
-            // Aborted placeholder: record it (so it isn't "new" again) but count
-            // nothing — there was no request, so there is no turn.
-            logger.debug("assistant message aborted; not counted as a turn", {
-              sessionID: session.sessionID,
-              messageID: usage.messageID,
+          if (usage.errored && isZero(fieldsOf(usage))) {
+            logger.debug("assistant message aborted without usage; not counted as a turn", {
+              sessionID: session.sessionID, messageID: usage.messageID,
             });
             return;
           }
 
-          if (isZero(delta) && !newlySeen) {
-            if (usage.completed && !session.finalized.has(usage.messageID)) {
-              session.finalized.add(usage.messageID);
-              finalizeTurn(session);
-            }
+          // Commit before updating in-memory reports: other processes may see
+          // the same message or different messages for this session.
+          let observation;
+          try {
+            observation = registry.recordUsage(session, usage);
+          } catch (error) {
+            if (properties["cacheSnipeExternalRetry"] === true) throw error;
+            enqueue(input, true);
+            logger.warn("usage ledger write failed; queued for retry", {
+              sessionID: usage.sessionID, messageID: usage.messageID,
+              error: error instanceof Error ? error.message : String(error),
+            });
             return;
           }
+          const { totals, delta } = observation;
+          stats.turns = totals.turns;
+          stats.missInput = totals.input;
+          stats.output = totals.output;
+          stats.reasoning = totals.reasoning;
+          stats.cacheRead = totals.cacheRead;
+          stats.cacheWrite = totals.cacheWrite;
+          stats.cost = totals.cost;
+          if (observation.conflict) {
+            registry.markDirty(session);
+            logger.warn("conflicting replay of a durable usage event retained for inspection", { sessionID: usage.sessionID, messageID: usage.messageID });
+            return;
+          }
+          if (observation.unresolved) {
+            registry.markDirty(session);
+            logger.warn("legacy usage needs reconciliation", { sessionID: session.sessionID, messageID: usage.messageID });
+            return;
+          }
+          if (isZero(delta) && !observation.finalized && !observation.reportingChanged) return;
 
-          if (!session.turnCounted.has(usage.messageID) && !isZero(delta)) {
-            session.requestAt = usage.requestAt;
-            session.usageRoute = identity;
-            // A "turn" is a message that delivered usage. A placeholder that
-            // arrives all-zero first (aborted request, or an empty step) is not a
-            // turn yet; if real usage arrives later it counts then, at the tail —
-            // so turnIndex stays aligned with history points.
-            stats.turns += 1;
-            session.turnIndex = stats.turns;
-            session.turnCounted.add(usage.messageID);
-            if (stats.turns === 1 && usage.completed && usage.cacheRead === 0 && usage.input > 0) {
-              registry.note(session, "turn 1 cold start (provider reported zero cache reads)");
+          if (observation.newTurn) {
+            if (stats.turns === 1 && usage.completed && (usage.reportedMask! & REPORTED.cacheRead) !== 0 && usage.cacheRead === 0 && usage.input > 0) {
+              registry.note(session, "turn 1 cold start (host reported zero cache reads)");
             }
           }
-          stats.cacheRead += delta.cacheRead;
-          stats.cacheWrite += delta.cacheWrite;
-          stats.missInput += delta.input;
-          stats.output += delta.output;
-          stats.reasoning += delta.reasoning;
-          stats.cost += delta.cost;
           if (usage.providerID) stats.providerID = usage.providerID;
           if (usage.modelID) stats.modelID = usage.modelID;
-          session.turnAccumulator = add(session.turnAccumulator, delta);
+          if (!observation.legacyContribution && observation.turnIndex > 0) {
+            const boundary = stats.segments?.find((segment) => segment.firstTurn === observation.turnIndex)?.boundary;
+            session.pendingHistory.set(usage.messageID, {
+              usage: observation.messageTotal, turn: observation.turnIndex, reportedMask: observation.reportedMask,
+              ...(boundary ? { boundary } : {}),
+              ...(usage.requestAt === undefined ? {} : { requestAt: usage.requestAt }), route: identity,
+            });
+          }
+
+          if (observation.previouslyFinalized && !observation.legacyContribution) {
+            registry.pushHistory(session, usage.messageID);
+            registry.markDirty(session);
+            return;
+          }
 
           const denom = stats.cacheRead + stats.missInput;
           logger.debug("usage", {
@@ -228,15 +273,17 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
             completed: usage.completed,
           });
 
-          if (usage.completed && !session.finalized.has(usage.messageID) && session.turnCounted.has(usage.messageID)) {
-            // Only a message that delivered usage may finalize: a completed
-            // zero placeholder (aborted request) must stay unfinalized, so real
-            // usage arriving later can still produce its history point.
+          if (observation.finalized && !session.finalized.has(usage.messageID)) {
             session.finalized.add(usage.messageID);
-            finalizeTurn(session);
+            finalizeTurn(session, usage.messageID);
           } else {
             registry.markDirty(session);
           }
+          return;
+        }
+
+        case "cachesnipe.unmatched": {
+          registry.writeDerived();
           return;
         }
 
@@ -245,7 +292,7 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
           if (typeof sessionID !== "string") return;
           const session = registry.peek(sessionID);
           if (!session?.stats) return;
-          finalizeTurn(session);
+          for (const messageID of [...session.pendingHistory.keys()]) finalizeTurn(session, messageID);
           registry.flush(session);
           return;
         }
@@ -253,11 +300,27 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
         case "session.compacted": {
           const sessionID = properties["sessionID"];
           if (typeof sessionID !== "string") return;
-          const session = registry.peek(sessionID);
-          if (!session?.stats) return;
+          const session = registry.peek(sessionID) ?? registry.observe(sessionID);
+          if (!session.stats) registry.activate(session, session.requestModel);
+          if (!session.stats) return;
+          const suppliedID = typeof properties["compactionID"] === "string" && properties["compactionID"]
+            ? properties["compactionID"] : undefined;
+          const eventID = suppliedID ?? `unidentified:${randomUUID()}`;
+          const reliable = !!suppliedID && properties["compactionReliable"] !== false;
+          let recorded;
+          try {
+            recorded = registry.recordCompaction(session, eventID, reliable);
+          } catch (error) {
+            if (properties["cacheSnipeExternalRetry"] === true) throw error;
+            enqueue({ ...input, event: { ...event, properties: { ...properties, compactionID: eventID, compactionReliable: reliable } } } as unknown as typeof input, true);
+            logger.warn("compaction ledger write failed; queued for retry", { sessionID, error: error instanceof Error ? error.message : String(error) });
+            return;
+          }
+          session.stats.compactions = recorded.count;
+          if (!recorded.added) return;
           session.pendingCompaction = true;
-          session.stats.compactions += 1;
-          registry.note(session, `compaction at turn ${session.stats.turns} (cache chain restarts)`) ;
+          registry.note(session, `compaction at turn ${session.stats.turns} (cache chain restarts)`);
+          if (!reliable) registry.note(session, "compaction events without a stable host ID may be counted more than once");
           registry.markDirty(session);
           logger.info("compaction completed", { sessionID, compactions: session.stats.compactions });
           return;
@@ -267,12 +330,51 @@ export function createEventHandler(deps: TelemetryDeps): NonNullable<Hooks["even
           return;
       }
     } catch (error) {
+      if (properties["cacheSnipeExternalRetry"] === true) throw error;
       logger.warn("event handler failed", {
         error: error instanceof Error ? error.message : String(error),
         type: (event as { type?: string }).type,
       });
     }
   };
+  const drainQueue = (): Promise<void> => {
+    if (draining) return draining;
+    draining = (async () => {
+      if (running) await running;
+      while (pending.length > 0) {
+        const input = pending.shift()!;
+        retrying = true;
+        retryFailed = false;
+        try { await process(input); } finally { retrying = false; }
+        if (retryFailed) break;
+      }
+    })().finally(() => {
+      draining = undefined;
+      if (pending.length > 0) schedule();
+    });
+    return draining;
+  };
+  const handler: NonNullable<Hooks["event"]> = async (input): Promise<void> => {
+    const properties = record((input.event as { properties?: unknown }).properties);
+    if (properties?.["cacheSnipeExternalRetry"] === true) return process(input);
+    while (running || draining) await (running ?? draining);
+    if (pending.length > 0) { enqueue(input); return; }
+    running = process(input);
+    try { await running; } finally {
+      running = undefined;
+      if (pending.length > 0) schedule();
+    }
+  };
+  return Object.assign(handler, {
+    drain: async (): Promise<number> => {
+      closing = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
+      if (draining) await draining;
+      await drainQueue();
+      return pending.length;
+    },
+  });
 }
 
 export const EMPTY_USAGE = ZERO_USAGE;

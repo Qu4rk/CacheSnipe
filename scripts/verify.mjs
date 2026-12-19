@@ -13,7 +13,7 @@ function signature(path) {
   return stat && `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
-function readDatabase(path, read) {
+export function readDatabase(path, read) {
   const wal = `${path}-wal`;
   const original = () => [signature(path), signature(wal)].join("|");
   for (let attempt = 0; attempt < 3; attempt++) {
