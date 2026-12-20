@@ -38,3 +38,11 @@ The installer adds `/cache-doctor`, `/cache-why`, `/cache-models` and `/cache-co
 ## Archive and reset
 
 Preview with `cachesnipe reset --stats-dir DIR`. Stop all OpenCode instances, then use `cachesnipe reset --stats-dir DIR --apply --offline` to move the complete store into the store directory of a unique sibling archive. New versions register active writers and refuse reset while they are running. The offline flag acknowledges that older versions cannot be detected. Archives can contain sensitive session data and should be protected accordingly. A lock left by a crashed process requires manual inspection before removal.
+
+## Cache benchmark
+
+`cachesnipe benchmark` previews the experiment. `cachesnipe benchmark --send` runs up to 60 OpenCode turns using synthetic prompts on two explicitly allowlisted free routes. The runner checks the host catalog for zero prices and stops on missing counters or errors. It creates temporary isolated state and requires access to the free routes. Free availability can change. Each route has three pairs of five turns, with the order alternating. Reported cache reads and latency describe the observed runs. Provider caching and startup time can affect the comparison. The experiment does not establish guaranteed savings.
+
+The live runner requires OpenCode Console access via `OPENCODE_API_KEY` or the OpenCode auth store. It refreshes the public model catalog in temporary host state and passes only the Console credential to the child process. A missing credential stops the run before requests. The benchmark has not been validated against a live account in this environment.
+
+Before sending, the runner fetches the official models.dev catalog over HTTPS and checks the selected routes for zero prices. It also checks the refreshed host catalog. It compares streamed token counts with the host SQLite database. Earlier arms may warm provider caches for later arms, so the observations have this limitation.

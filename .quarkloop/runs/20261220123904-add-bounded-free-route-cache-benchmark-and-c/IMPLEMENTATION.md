@@ -1,0 +1,1 @@
+Added guarded benchmark and CI matrix. Public catalog confirms zero prices. Live request stalled and was stopped; no OpenCode Console credential found. Runner now rejects missing credentials. Synthetic 60-turn fixture and full 216 tests, typecheck, wires, diff passed. Live results unavailable.
