@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { acquireStoreLease } from "./store-lease.js";
 import type { Logger } from "./log.js";
 import { UsageLedger, type UsageObservation, type UsageTotals } from "./usage-ledger.js";
 import { loadPriceTable, type PriceTable } from "./prices.js";
@@ -90,6 +91,7 @@ export function mergeSessions(a: SessionStats, b: SessionStats): SessionStats {
 
 export class StatsStore {
   readonly paths: StorePaths;
+  private releaseLease: (() => void) | undefined;
   private readonly logger: Logger;
   private readonly retentionDays: number;
   private priceTable: PriceTable | undefined;
@@ -110,6 +112,7 @@ export class StatsStore {
   private lastActive: SessionStats | undefined;
 
   constructor(input: { dir: string; logger: Logger; retentionDays?: number }) {
+    this.releaseLease = acquireStoreLease(input.dir);
     this.paths = storePaths(input.dir);
     this.logger = input.logger;
     this.retentionDays = input.retentionDays ?? 30;
@@ -193,6 +196,8 @@ export class StatsStore {
     this.flushTimer = undefined;
     this.usageLedger?.close();
     this.usageLedger = undefined;
+    this.releaseLease?.();
+    this.releaseLease = undefined;
   }
 
   prices(): PriceTable {

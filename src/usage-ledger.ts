@@ -1,3 +1,4 @@
+import { acquireStoreLease } from "./store-lease.js";
 import type { DatabaseSync as NodeDatabase } from "node:sqlite";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -88,13 +89,17 @@ export class UsageLedger {
   private readonly directory: string;
   private globalSnapshotActive = false;
 
+  private releaseLease: () => void;
+
   constructor(directory: string) {
+    this.releaseLease = acquireStoreLease(directory);
+    let opened: NodeDatabase | undefined;
+    try {
     this.directory = directory;
-    this.db = new Database(join(directory, "usage.sqlite"));
+    this.db = opened = new Database(join(directory, "usage.sqlite"));
     this.db.exec("PRAGMA busy_timeout = 5000");
     let version = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
     if (version.user_version > 19) {
-      this.db.close();
       throw new Error(`Unsupported usage ledger version ${version.user_version}`);
     }
     // journal_mode can report SQLITE_BUSY immediately when several new
@@ -106,8 +111,7 @@ export class UsageLedger {
         break;
       } catch (error) {
         if (!(error instanceof Error) || !error.message.includes("database is locked") || Date.now() >= deadline) {
-          this.db.close();
-          throw error;
+              throw error;
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
@@ -294,7 +298,11 @@ export class UsageLedger {
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
-      this.db.close();
+      throw error;
+    }
+    } catch (error) {
+      if (opened) opened.close();
+      this.releaseLease();
       throw error;
     }
   }
@@ -1095,5 +1103,6 @@ export class UsageLedger {
 
   close(): void {
     this.db.close();
+    this.releaseLease();
   }
 }

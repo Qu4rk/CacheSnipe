@@ -1,0 +1,1 @@
+Added shared writer leases and filesystem gate, offline archive with unique sibling destination, CLI and command. Synthetic reset tests and 207 tests, typecheck, both wires passed. Added recognition guard for unrelated directories after full run.

@@ -34,3 +34,7 @@ The installer adds `/cache-doctor`, `/cache-why`, `/cache-models` and `/cache-co
 ## Database verification
 
 `cachesnipe verify --session ID --require-match` compares recorded OpenCode usage with the stored CacheSnipe snapshot. Use `--db PATH` and `--stats-dir DIR` for custom locations. `--min-hit RATIO`, `--reject-cold-resets` and `--json` are available. Without a session ID the most recent completed usage is selected. A missing comparable record fails when `--require-match` is set.
+
+## Archive and reset
+
+Preview with `cachesnipe reset --stats-dir DIR`. Stop all OpenCode instances, then use `cachesnipe reset --stats-dir DIR --apply --offline` to move the complete store into the store directory of a unique sibling archive. New versions register active writers and refuse reset while they are running. The offline flag acknowledges that older versions cannot be detected. Archives can contain sensitive session data and should be protected accordingly. A lock left by a crashed process requires manual inspection before removal.
