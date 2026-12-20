@@ -191,6 +191,16 @@ async function refreshReports(statsDir, sessionID) {
   return reportsRefreshed;
 }
 
+export async function resolveOrder(statsDir, file) {
+  if (statSync(file).size > 16 * 1024 * 1024) throw new Error("Order evidence file exceeds 16 MiB");
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  if (!doc || doc.version !== 1 || typeof doc.sessionID !== "string") throw new Error("Invalid order evidence document");
+  const { UsageLedger } = await import("../dist/src/usage-ledger.js");
+  const ledger = new UsageLedger(statsDir);
+  try { return { applied: ledger.importV2Order(doc.sessionID, doc.events, doc.evidence) }; }
+  finally { ledger.close(); }
+}
+
 export async function resolveBaseline(statsDir, file) {
   if (!existsSync(join(statsDir, "usage.sqlite"))) throw new Error("No usage ledger exists in that statistics directory");
   if (statSync(file).size > 16 * 1024 * 1024) throw new Error("Baseline file exceeds 16 MiB");
@@ -227,7 +237,7 @@ export async function runReconcile(args = process.argv.slice(2)) {
     "stats-dir": { type: "string" }, session: { type: "string" }, file: { type: "string" }, help: { type: "boolean" },
   } });
   if (!command || command === "help" || values.help) {
-    console.log(`CacheSnipe reconciliation\n\n  inspect [--stats-dir DIR] [--session ID]\n  apply --file CHECKPOINT.json [--stats-dir DIR]\n  resolve-baseline --file BASELINE.json [--stats-dir DIR]\n  resolve-history --file HISTORY.json [--stats-dir DIR]\n\nInspection produces JSON without prompt contents. Apply only independently verified cutover counters; the source text records your evidence and is not independently verified by CacheSnipe.\nCheckpoint format: {"version":1,"sessionID":"...","checkpoints":[{"messageID":"...","included":{"input":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0,"cost":0},"evidence":"source identifier"}]}\nBaseline format: {"version":1,"sessionID":"...","baseline":{"cutoff":0,"input":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0,"cost":0,"turns":0},"evidence":"source identifier"}\nThe independently verified baseline must use the existing cutover timestamp shown by inspect; changing it requires separate reconciliation. If historic turns conflict, include history: {"evidence":"source identifier","points":[{"turn":1,"at":0,"cacheRead":0,"missInput":0,"output":0,"cost":0,"hitRate":null}]}. Original histories are archived in the ledger.\nLate-history format: {"version":1,"sessionID":"...","history":{"evidence":"source identifier","points":[]}}`);
+    console.log(`CacheSnipe reconciliation\n\n  inspect [--stats-dir DIR] [--session ID]\n  apply --file CHECKPOINT.json [--stats-dir DIR]\n  resolve-baseline --file BASELINE.json [--stats-dir DIR]\n  resolve-order --file ORDER.json [--stats-dir DIR]\n  resolve-history --file HISTORY.json [--stats-dir DIR]\n\nInspection produces JSON without prompt contents. Apply only independently verified cutover counters; the source text records your evidence and is not independently verified by CacheSnipe.\nCheckpoint format: {"version":1,"sessionID":"...","checkpoints":[{"messageID":"...","included":{"input":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0,"cost":0},"evidence":"source identifier"}]}\nBaseline format: {"version":1,"sessionID":"...","baseline":{"cutoff":0,"input":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0,"cost":0,"turns":0},"evidence":"source identifier"}\nThe independently verified baseline must use the existing cutover timestamp shown by inspect; changing it requires separate reconciliation. If historic turns conflict, include history: {"evidence":"source identifier","points":[{"turn":1,"at":0,"cacheRead":0,"missInput":0,"output":0,"cost":0,"hitRate":null}]}. Original histories are archived in the ledger.\nLate-history format: {"version":1,"sessionID":"...","history":{"evidence":"source identifier","points":[]}}`);
     return 0;
   }
   const dir = values["stats-dir"] ?? defaultStats;
@@ -237,6 +247,9 @@ export async function runReconcile(args = process.argv.slice(2)) {
   } else if (command === "apply") {
     if (!values.file || values.session) throw new Error("apply requires --file and takes the session ID from that document");
     console.log(JSON.stringify(await applyCheckpoints(dir, values.file), null, 2));
+  } else if (command === "resolve-order") {
+    if (!values.file || values.session) throw new Error("resolve-order requires --file");
+    console.log(JSON.stringify(await resolveOrder(dir, values.file), null, 2));
   } else if (command === "resolve-baseline") {
     if (!values.file || values.session) throw new Error("resolve-baseline requires --file and takes the session ID from that document");
     console.log(JSON.stringify(await resolveBaseline(dir, values.file), null, 2));

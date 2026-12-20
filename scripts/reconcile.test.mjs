@@ -569,3 +569,25 @@ test("derived reports preserve a high-timestamp unflushed legacy point before me
     assert.ok(aggregate.find((item) => item.sessionID === "legacy").accountingUnresolved > 0);
   } finally { other.cleanup(); ctx.cleanup(); }
 });
+
+test("explicit V2 sequence evidence is atomic and replayable", async (t) => {
+  const { UsageLedger } = await import("../dist/src/usage-ledger.js");
+  const root = mkdtempSync(join(tmpdir(), "cachesnipe-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = new UsageLedger(root);
+  try {
+    const usageJSON = JSON.stringify({ tokens: { input: 10, cache: { read: 90 } }, cost: 0 });
+    ledger.rememberStepEnd({ sessionID: "ses_order", messageID: "m", eventID: "step", sequence: -1, created: 20, usageJSON });
+    ledger.rememberDeferredCompaction("ses_order", "compact", -1, "");
+    assert.throws(() => ledger.importV2Order("ses_order", [{ eventID: "step", sequence: 2 }], "host trace"), /cover all/);
+    assert.equal(ledger.unmatchedStepEnds("ses_order")[0].sequence, -1);
+    ledger.recordStepStart({ sessionID: "ses_order", messageID: "m", eventID: "start", sequence: 9, started: 10, providerID: "deepseek", modelID: "deepseek-flash", directory: root });
+    assert.throws(() => ledger.importV2Order("ses_order", [{ eventID: "compact", sequence: 9 }, { eventID: "step", sequence: 2 }], "host trace"), /Conflicting/);
+    const entries = [{ eventID: "compact", sequence: 1 }, { eventID: "step", sequence: 2 }];
+    assert.equal(ledger.importV2Order("ses_order", entries, "host trace"), 2);
+    assert.equal(ledger.importV2Order("ses_order", entries, "host trace"), 0);
+    assert.throws(() => ledger.importV2Order("ses_order", entries, "different"), /Conflicting/);
+    assert.equal(ledger.unmatchedStepEnds("ses_order")[0].sequence, 2);
+    assert.equal(ledger.deferredCompactions("ses_order")[0].sequence, 1);
+  } finally { ledger.close(); }
+});

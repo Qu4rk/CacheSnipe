@@ -46,3 +46,7 @@ Preview with `cachesnipe reset --stats-dir DIR`. Stop all OpenCode instances, th
 The live runner requires OpenCode Console access via `OPENCODE_API_KEY` or the OpenCode auth store. It refreshes the public model catalog in temporary host state and passes only the Console credential to the child process. A missing credential stops the run before requests. The benchmark has not been validated against a live account in this environment.
 
 Before sending, the runner fetches the official models.dev catalog over HTTPS and checks the selected routes for zero prices. It also checks the refreshed host catalog. It compares streamed token counts with the host SQLite database. Earlier arms may warm provider caches for later arms, so the observations have this limitation.
+
+## Resolve V2 event order
+
+Use `npm run reconcile -- resolve-order --file ORDER.json --stats-dir DIR` only with independently verified host sequence numbers. The file contains `{"version":1,"sessionID":"ses_id","events":[{"eventID":"event_id","sequence":123}],"evidence":"host trace reference"}`. Include every pending event whose sequence is missing. Conflicting IDs and sequences fail atomically. The next OpenCode event retries recovery using the recorded order.

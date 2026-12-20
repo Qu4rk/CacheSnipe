@@ -1,0 +1,41 @@
+{
+  "base_commit": "b5c04ca5c4c07a11496507fb4ffca6fea129c63b",
+  "blocked_from": null,
+  "blocker": null,
+  "candidate_head": "b5c04ca5c4c07a11496507fb4ffca6fea129c63b",
+  "convergence_continue_count": 0,
+  "created_at": "2026-12-20T12:50:16Z",
+  "escalation_reason": null,
+  "last_convergence_action": null,
+  "last_convergence_actor": null,
+  "last_convergence_reason": null,
+  "last_review_fingerprints": {
+    "docs/CLI.md": "f300665df66c581bc20d06688f3acbc876f073a9639aa224fd7afe1d6e80ce38",
+    "scripts/reconcile.mjs": "2d2f774b2b36feb0d7e4cbb5812a6483274808b457158c52e0872dac97049b4a",
+    "scripts/reconcile.test.mjs": "027ebb8e5977099b4703b3bdfccd954435bff63adcad4eff2bc533b5a581f24c",
+    "scripts/v2-restart.test.mjs": "562b59712035ff5e19732fad0078e2c1bf4785d5aff9e89c60c75a3f6f207850",
+    "src/usage-ledger.ts": "319380c4ecc94eb6e88fc1f19e8662c0190636e07fc57ce8c422959684e53b0f"
+  },
+  "last_reviewed_head": "b5c04ca5c4c07a11496507fb4ffca6fea129c63b",
+  "latest_verdict": "APPROVED",
+  "max_replans": 1,
+  "max_review_rounds": 3,
+  "phase": "APPROVED",
+  "plan_revision": 1,
+  "replan_count": 0,
+  "review_gate": {
+    "failed_required_ac": 0,
+    "open_findings": 0,
+    "unverified_required_ac": 0
+  },
+  "review_round": 2,
+  "run_id": "20261220125016-resolve-mixed-v2-event-ordering-with-explici",
+  "schema_version": 2,
+  "senior_author_actor": null,
+  "senior_authored_delta": false,
+  "senior_recovery_active": false,
+  "senior_recovery_count": 0,
+  "senior_recovery_required": false,
+  "task": "Resolve mixed V2 event ordering with explicit evidence",
+  "updated_at": "2026-12-20T12:56:15Z"
+}

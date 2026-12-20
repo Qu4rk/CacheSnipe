@@ -1,0 +1,1 @@
+Added explicit V2 order evidence import, atomic validation, replay support and CLI documentation. Synthetic restart and rollback tests passed. Full 218 tests, typecheck, both wire checks and diff passed.

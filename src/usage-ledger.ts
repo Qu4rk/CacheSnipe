@@ -160,6 +160,10 @@ export class UsageLedger {
         start_event_id TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', PRIMARY KEY (session_id, event_id)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS unmatched_step_lookup ON unmatched_step_end (session_id, message_id, sequence);
+      CREATE TABLE IF NOT EXISTS v2_order_evidence (
+        session_id TEXT NOT NULL, event_id TEXT NOT NULL, sequence INTEGER NOT NULL, evidence TEXT NOT NULL,
+        PRIMARY KEY (session_id, event_id)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS deferred_v2_compaction (
         session_id TEXT NOT NULL, event_id TEXT NOT NULL, sequence INTEGER NOT NULL, directory TEXT NOT NULL,
         PRIMARY KEY (session_id, event_id)
@@ -684,6 +688,47 @@ export class UsageLedger {
       }>;
   }
 
+  importV2Order(sessionID: string, entries: Array<{ eventID: string; sequence: number }>, evidence: string): number {
+    if (!isValidSessionID(sessionID) || !Array.isArray(entries) || !entries.length || entries.length > 10000 ||
+      typeof evidence !== "string" || !evidence.trim() || evidence.length > 1000 || evidence.includes("\0"))
+      throw new Error("Invalid V2 order evidence");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const pending = [
+        ...this.unmatchedStepEnds(sessionID).map(e => ({ ...e, table: "unmatched_step_end" })),
+        ...this.deferredCompactions(sessionID).map(e => ({ ...e, table: "deferred_v2_compaction" })),
+      ];
+      const previous = this.db.prepare("SELECT event_id AS eventID, sequence, evidence FROM v2_order_evidence WHERE session_id = ?").all(sessionID) as Array<{eventID:string; sequence:number; evidence:string}>;
+      const starts = this.db.prepare("SELECT event_id AS eventID, sequence FROM step_start WHERE session_id = ?").all(sessionID) as Array<{eventID:string; sequence:number}>;
+      const ids = new Set<string>(), sequences = new Set<number>();
+      let applied = 0;
+      for (const entry of entries) {
+        if (!entry || typeof entry.eventID !== "string" || !entry.eventID || entry.eventID.length > 512 || entry.eventID.includes("\0") ||
+            !Number.isSafeInteger(entry.sequence) || entry.sequence < 0 || ids.has(entry.eventID) || sequences.has(entry.sequence))
+          throw new Error("Invalid or duplicate V2 order entry");
+        ids.add(entry.eventID); sequences.add(entry.sequence);
+        const old = previous.find(e => e.eventID === entry.eventID);
+        const matches = pending.filter(e => e.eventID === entry.eventID);
+        if (old) {
+          if (old.sequence !== entry.sequence || old.evidence !== evidence) throw new Error("Conflicting V2 order evidence");
+          continue;
+        }
+        if (matches.length !== 1 || matches[0]!.sequence >= 0) throw new Error("Unknown or already sequenced V2 event");
+        if (starts.some(e => e.eventID !== entry.eventID && e.sequence === entry.sequence) ||
+            pending.some(e => e.eventID !== entry.eventID && e.sequence === entry.sequence) ||
+            previous.some(e => e.sequence === entry.sequence)) throw new Error("Conflicting V2 sequence");
+        const table = matches[0]!.table;
+        this.db.prepare(`UPDATE ${table} SET sequence = ? WHERE session_id = ? AND event_id = ?`).run(entry.sequence, sessionID, entry.eventID);
+        this.db.prepare("INSERT INTO v2_order_evidence VALUES (?, ?, ?, ?)").run(sessionID, entry.eventID, entry.sequence, evidence);
+        matches[0]!.sequence = entry.sequence;
+        applied++;
+      }
+      if (pending.some(e => e.sequence < 0)) throw new Error("Evidence must cover all unsequenced pending events");
+      this.db.exec("COMMIT");
+      return applied;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
   rememberDeferredCompaction(sessionID: string, eventID: string, sequence: number, directory: string): void {
     this.db.prepare("INSERT OR IGNORE INTO deferred_v2_compaction (session_id, event_id, sequence, directory) VALUES (?, ?, ?, ?)")
       .run(sessionID, eventID, sequence, directory);
@@ -807,7 +852,7 @@ export class UsageLedger {
         this.db.exec("COMMIT");
         return false;
       }
-      for (const table of ["usage", "unresolved_legacy_usage", "legacy_baseline_conflict", "legacy_baseline_resolution", "legacy_baseline_history", "legacy_late_history", "legacy_history_revision", "legacy_message_checkpoint", "legacy_checkpoint_evidence", "usage_conflict", "step_start", "unmatched_step_end", "deferred_v2_compaction", "compaction_boundary", "compaction_baseline", "session_baseline", "session_metadata"]) {
+      for (const table of ["usage", "unresolved_legacy_usage", "legacy_baseline_conflict", "legacy_baseline_resolution", "legacy_baseline_history", "legacy_late_history", "legacy_history_revision", "legacy_message_checkpoint", "legacy_checkpoint_evidence", "usage_conflict", "step_start", "unmatched_step_end", "deferred_v2_compaction", "v2_order_evidence", "compaction_boundary", "compaction_baseline", "session_baseline", "session_metadata"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sessionID);
       }
       removeFile();

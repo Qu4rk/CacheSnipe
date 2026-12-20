@@ -644,3 +644,22 @@ test("mixed ordering still retires a known filtered event and counts accepted un
     finally { ledger.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("verified sequence evidence releases retained mixed events on restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-v2-evidence-"));
+  try {
+    const ledger = new UsageLedger(dir);
+    const usageJSON = JSON.stringify({ tokens: { input: 20, output: 2, cache: { read: 80, write: 0 } }, cost: 0 });
+    ledger.rememberStepEnd({ sessionID, messageID: "message", eventID: "A", sequence: 11, created: baseTime + 11, directory: dir, usageJSON,
+      request: { providerID: model.providerID, modelID: model.id, started: baseTime + 10 } });
+    ledger.rememberDeferredCompaction(sessionID, "compact", -1, dir);
+    ledger.importV2Order(sessionID, [{ eventID: "compact", sequence: 12 }], "verified host event log");
+    ledger.close();
+    await run(dir, []);
+    const check = new UsageLedger(dir);
+    try {
+      assert.equal(check.unmatchedStepCount(sessionID), 0);
+      assert.equal(check.totals(sessionID).turns, 1);
+    } finally { check.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
