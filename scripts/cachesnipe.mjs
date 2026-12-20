@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { catalog, defaultConfigDir, doctor, explain } from "./diagnostics.mjs";
 import { fileURLToPath } from "node:url";
 
 const fields = ["input", "output", "reasoning", "cacheRead", "cacheWrite", "cost"];
@@ -149,8 +150,35 @@ export function compareSessions(sessions, groupBy) {
 }
 
 export function runCli(args = process.argv.slice(2)) {
+  if (["doctor", "models", "why"].includes(args[0])) {
+    const [command, ...rest] = args;
+    const { values } = parseArgs({ args: rest, options: {
+      "config-dir": { type: "string" }, "stats-dir": { type: "string" }, session: { type: "string" }, help: { type: "boolean" },
+    } });
+    if (values.help) { console.log("cachesnipe doctor [--config-dir DIR] [--stats-dir DIR]\ncachesnipe models\ncachesnipe why --session ID [--stats-dir DIR]"); return 0; }
+    if (command === "doctor") {
+      if (values.session) throw new Error("--session is only supported by why");
+      const checks = doctor(values["config-dir"] ?? defaultConfigDir(), values["stats-dir"] ?? defaultDir());
+      for (const check of checks) console.log(`${check.status}  ${check.name}  ${check.detail ?? ""}`);
+      return checks.some(c => c.status === "error") ? 1 : 0;
+    }
+    if (command === "models") {
+      if (values.session || values["config-dir"] || values["stats-dir"]) throw new Error("models accepts no paths or session");
+      console.log(`Direct DeepSeek catalog verified ${catalog.verifiedOn}; prices USD per million tokens.`);
+      for (const [id, model] of Object.entries(catalog.models)) console.log(`${id} (${model.version}) input ${model.offPeak.input} cache read ${model.offPeak.cacheRead} output ${model.offPeak.output} off peak`);
+      console.log("Catalog entries do not establish availability on your provider.");
+      return 0;
+    }
+    if (!values.session || values["config-dir"]) throw new Error("why requires --session ID");
+    const snapshot = loadSnapshot(values["stats-dir"] ?? defaultDir());
+    const session = snapshot.sessions.find(s => s.sessionID === values.session);
+    if (!session) throw new Error("Session not found in stored snapshot");
+    console.log("Stored segment totals may lag active sessions. Differences alone cannot establish cause.");
+    for (const line of explain(session)) console.log(line);
+    return 0;
+  }
   if (args.length === 0 || args[0] === "--help" || args[0] === "help") {
-    console.log("CacheSnipe\n\n  cachesnipe stats [--last Nd] [--stats-dir DIR]\n  cachesnipe compare --group-by model|provider [--last Nd] [--stats-dir DIR]\n  cachesnipe export --format json [--stats-dir DIR]\n\nReads stored snapshots; active sessions may not yet be reflected. --last filters whole sessions by last update.");
+    console.log("CacheSnipe\n\n  cachesnipe doctor [--config-dir DIR] [--stats-dir DIR]\n  cachesnipe models\n  cachesnipe why --session ID [--stats-dir DIR]\n  cachesnipe stats [--last Nd] [--stats-dir DIR]\n  cachesnipe compare --group-by model|provider [--last Nd] [--stats-dir DIR]\n  cachesnipe export --format json [--stats-dir DIR]\n\nReads stored snapshots; active sessions may not yet be reflected. --last filters whole sessions by last update.");
     return 0;
   }
   const [command, ...rest] = args;

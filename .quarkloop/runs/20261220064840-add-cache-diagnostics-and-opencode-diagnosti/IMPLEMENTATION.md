@@ -1,0 +1,1 @@
+Added read-only doctor, models and why, four command templates and installer rendering. Synthetic diagnostics and installer fixtures passed. Full suite 205/205, typecheck, V1 40/40, V2 and diff check passed. Config registration detection is limited to known forms. Why compares segment totals, which may cover unequal turns.

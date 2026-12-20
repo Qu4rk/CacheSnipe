@@ -14,7 +14,7 @@ const oldSpec = new URL("../../Cache-Hitter/dist/src/plugin.js", import.meta.url
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "cachesnipe-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const configDir = join(root, "config");
+  const configDir = join(root, "config ' `tick` $(touch nope)");
   mkdirSync(configDir);
   const configs = ["opencode.json", "opencode.jsonc"].map((name) => join(configDir, name));
   const initial = {
@@ -68,6 +68,15 @@ test("installer migrates both config files and renders commands for a custom sta
   }
   assert.match(readFileSync(configs[1], "utf8"), /keep this comment/);
   const commands = join(configDir, "commands");
+  for (const name of ["doctor", "why", "models", "compare"]) {
+    const text = readFileSync(join(commands, `cache-${name}.md`), "utf8");
+    assert.doesNotMatch(text, /__CACHESNIPE_CLI__|__STATS_DIR__|__CONFIG_DIR__/);
+  }
+  const doctorText = readFileSync(join(commands, "cache-doctor.md"), "utf8");
+  const doctorCommand = /!\x60([^\x60]+)\x60/.exec(doctorText)?.[1];
+  const doctor = spawnSync("bash", ["-c", doctorCommand], { cwd: root, encoding: "utf8" });
+  assert.equal(doctor.status, 0, doctor.stderr);
+  assert.match(doctor.stdout, /CacheSnipe registration found/);
   const commandFile = join(commands, "cache-stats.md");
   const command = /!\x60([^\x60]+)\x60/.exec(readFileSync(commandFile, "utf8"))?.[1];
   mkdirSync(statsDir);

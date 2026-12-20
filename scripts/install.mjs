@@ -12,7 +12,7 @@ const repo = fileURLToPath(new URL("../", import.meta.url));
 const defaultStats = join(homedir(), ".local", "share", "opencode", "deepseek-cache");
 const entryPath = join("dist", "src", "plugin.js");
 const pluginSpec = pathToFileURL(resolve(repo)).href;
-const commands = ["cache-stats.md", "cache-graph.md", "cache-reset.md", "cache-warm.md"];
+const commands = ["cache-stats.md", "cache-graph.md", "cache-reset.md", "cache-warm.md", "cache-doctor.md", "cache-why.md", "cache-models.md", "cache-compare.md"];
 
 function readTarget(path) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -29,8 +29,11 @@ function shellPath(path) {
   return `"$(node -p 'Buffer.from("${encoded}","base64").toString()')"`;
 }
 
-function renderCommand(name, statsDir) {
+function renderCommand(name, statsDir, configDir) {
   return readFileSync(join(repo, "commands", name), "utf8")
+    .replaceAll('"__CACHESNIPE_CLI__"', () => shellPath(join(repo, "scripts", "cachesnipe.mjs")))
+    .replaceAll('"__CONFIG_DIR__"', () => shellPath(configDir))
+    .replaceAll('"__STATS_DIR__"', () => shellPath(statsDir))
     .replaceAll('"$HOME/.local/share/opencode/deepseek-cache"', () => shellPath(statsDir))
     .replaceAll('"$HOME/.local/share/opencode/deepseek-cache/summary.txt"', () => shellPath(join(statsDir, "summary.txt")))
     .replaceAll('"$HOME/.local/share/opencode/deepseek-cache/graph.txt"', () => shellPath(join(statsDir, "graph.txt")))
@@ -117,7 +120,7 @@ async function install() {
     const [statsDir] = destinations;
     for (const name of commands) {
       const path = join(configDir, "commands", name);
-      changes.push({ path, before: readTarget(path), text: renderCommand(name, statsDir) });
+      changes.push({ path, before: readTarget(path), text: renderCommand(name, statsDir, configDir) });
     }
   }
   const pending = changes.filter(({ before, text }) => before?.text !== text);

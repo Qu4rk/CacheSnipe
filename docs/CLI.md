@@ -20,3 +20,13 @@ Use `--stats-dir /absolute/path` when CacheSnipe writes its statistics to a cust
 For unresolved legacy evidence, use the checkout's `npm run reconcile -- help`. A mixed-order V2 session may remain partial if its events lack sufficient ordering evidence.
 
 `compare --group-by model` separates provider/model/variant routes; `--group-by provider` groups the observed segments by provider. The displayed cache share describes the available segments and is not proof that CacheSnipe caused an improvement. Usage absent from route segments, including older aggregate-only records, appears as **unallocated** rather than being assigned to the most recent model. An unknown residual remains unavailable; partial data never receives a precise cache-share percentage.
+
+## Diagnostics
+
+`cachesnipe doctor` checks the Node runtime, selected OpenCode config files and snapshot presence. Use `--config-dir DIR` and `--stats-dir DIR` for custom locations. Registration detection recognizes the installed package and current checkout paths. Other forms may need manual inspection.
+
+`cachesnipe models` lists the bundled direct DeepSeek catalog and its verification date. Availability on a hosted route depends on the provider.
+
+`cachesnipe why --session ID` reports recorded segment boundaries and changes. Segment totals can differ because the segments cover different numbers of turns. The command cannot establish a cause from a drop alone.
+
+The installer adds `/cache-doctor`, `/cache-why`, `/cache-models` and `/cache-compare`.
