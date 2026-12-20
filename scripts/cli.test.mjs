@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -82,11 +83,26 @@ test("packaged binary runs from a clean offline temporary install", () => {
     const install = spawnSync("npm", ["install", "--ignore-scripts", "--offline", "--no-audit", "--no-fund", archive], { cwd: installDir, encoding: "utf8", env: { ...process.env, npm_config_cache: join(root, "cache") } });
     assert.equal(install.status, 0, install.stderr);
     const help = spawnSync(join(installDir, "node_modules", ".bin", "cachesnipe"), ["--help"], { encoding: "utf8" });
-    assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /stats/); assert.match(help.stdout, /export/); assert.match(help.stdout, /compare/);
+    assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /stats/); assert.match(help.stdout, /export/); assert.match(help.stdout, /compare/); assert.match(help.stdout, /verify/);
     const statsDir = join(root, "packaged-stats"); mkdirSync(statsDir);
     writeFileSync(join(statsDir, "aggregate.json"), JSON.stringify(fixture(Date.now())));
     const compared = spawnSync(join(installDir, "node_modules", ".bin", "cachesnipe"), ["compare", "--group-by", "model", "--stats-dir", statsDir], { encoding: "utf8" });
     assert.equal(compared.status, 0, compared.stderr); assert.match(compared.stdout, /provider=deepseek model=deepseek-flash/);
+    const verifyHelp = spawnSync(join(installDir, "node_modules", ".bin", "cachesnipe"), ["verify", "--help"], { encoding: "utf8" });
+    assert.equal(verifyHelp.status, 0, verifyHelp.stderr); assert.match(verifyHelp.stdout, /require-match/);
+    const dbPath = join(root, "fixture.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)");
+    db.prepare("INSERT INTO message VALUES ('m','ses_test',10,?)").run(JSON.stringify({
+      role: "assistant", providerID: "deepseek", modelID: "deepseek-flash",
+      tokens: { input: 100, output: 10, cache: { read: 900, write: 0 } }, time: { completed: 20 }
+    }));
+    db.close();
+    const binary = join(installDir, "node_modules", ".bin", "cachesnipe");
+    const verified = spawnSync(binary, ["verify", "--db", dbPath, "--session", "ses_test", "--stats-dir", statsDir, "--json"], { encoding: "utf8" });
+    assert.equal(verified.status, 0, verified.stderr);
+    assert.equal(JSON.parse(verified.stdout).totals.cacheRead, 900);
+    assert.equal(spawnSync(binary, ["verify", "--db", dbPath, "--session", "ses_test", "--stats-dir", statsDir, "--require-match"]).status, 1);
     const plugin = spawnSync(process.execPath, ["--input-type=module", "-e", "import('cachesnipe').then(m => { if (!m.default) process.exit(2); })"], { cwd: installDir, encoding: "utf8" });
     assert.equal(plugin.status, 0, plugin.stderr);
     const configDir = join(root, "opencode-config");

@@ -184,7 +184,10 @@ export function verifyDatabase({ path, sessionID, directory, statsDir, minHit, r
     const fields = ["turns", "cacheRead", "missInput", "cacheWrite"];
     if (!fields.every((field) => Number.isFinite(plugin[field]) && plugin[field] >= 0)) {
       comparison = "unreadable";
-    } else if (plugin.turns !== totals.turns || turns.some((turn) => !turn.cacheAvailable)) {
+    } else if (plugin.turns !== totals.turns ||
+      [plugin.accountingUnresolved, plugin.conflictingSteps, plugin.unmatchedSteps].some(n => n !== undefined && (!Number.isSafeInteger(n) || n !== 0)) ||
+      ["input", "cacheRead", "cacheWrite"].some(field => plugin.coverage?.[field] !== "complete") ||
+      turns.some((turn) => !turn.cacheAvailable)) {
       comparison = "partial";
     } else {
       const writesComparable = turns.every((turn) => turn.writeAvailable);

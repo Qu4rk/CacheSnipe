@@ -1,0 +1,42 @@
+{
+  "base_commit": "b8e0af2992d73311cb973ee2f6618694f1d8494f",
+  "blocked_from": null,
+  "blocker": null,
+  "candidate_head": "b8e0af2992d73311cb973ee2f6618694f1d8494f",
+  "convergence_continue_count": 0,
+  "created_at": "2026-12-20T06:55:54Z",
+  "escalation_reason": null,
+  "last_convergence_action": null,
+  "last_convergence_actor": null,
+  "last_convergence_reason": null,
+  "last_review_fingerprints": {
+    "docs/CLI.md": "3ea9265540b018f5d372ce64a21e9fa195a3e58674c218452d38db9baeb3a476",
+    "scripts/cachesnipe.mjs": "759f89bfb10baa87dd1f0a9a9373a56de87d656e8d83aa4b3dd83e631632d173",
+    "scripts/cli-verify.test.mjs": "1463cd671b0cd5f3e9075e5aa71b0ebb7cde97bf56dcb98cd73018c535ceab8f",
+    "scripts/cli.test.mjs": "cd7576f640a7b1ab36b0444d2033582884de7499afc5a908045a0c0553536672",
+    "scripts/verify.mjs": "be8401e571741624bb1b738fe23b4907aa34e36d4a3c853dacc286ae782b11d2",
+    "scripts/verify.test.mjs": "baf711ddc8716afe2bf7f99ff5df237c9185bb7cea077dac1cd591522c2907b3"
+  },
+  "last_reviewed_head": "b8e0af2992d73311cb973ee2f6618694f1d8494f",
+  "latest_verdict": "APPROVED",
+  "max_replans": 1,
+  "max_review_rounds": 3,
+  "phase": "APPROVED",
+  "plan_revision": 1,
+  "replan_count": 0,
+  "review_gate": {
+    "failed_required_ac": 0,
+    "open_findings": 0,
+    "unverified_required_ac": 0
+  },
+  "review_round": 3,
+  "run_id": "20261220065554-expose-database-verification-through-cachesn",
+  "schema_version": 2,
+  "senior_author_actor": null,
+  "senior_authored_delta": false,
+  "senior_recovery_active": false,
+  "senior_recovery_count": 0,
+  "senior_recovery_required": false,
+  "task": "Expose database verification through CacheSnipe CLI",
+  "updated_at": "2026-12-20T07:03:06Z"
+}

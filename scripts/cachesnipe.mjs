@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { runVerify } from "./verify.mjs";
 import { catalog, defaultConfigDir, doctor, explain } from "./diagnostics.mjs";
 import { fileURLToPath } from "node:url";
 
@@ -150,6 +151,9 @@ export function compareSessions(sessions, groupBy) {
 }
 
 export function runCli(args = process.argv.slice(2)) {
+  if (args[0] === "verify") {
+    return runVerify(args.slice(1));
+  }
   if (["doctor", "models", "why"].includes(args[0])) {
     const [command, ...rest] = args;
     const { values } = parseArgs({ args: rest, options: {
@@ -178,7 +182,7 @@ export function runCli(args = process.argv.slice(2)) {
     return 0;
   }
   if (args.length === 0 || args[0] === "--help" || args[0] === "help") {
-    console.log("CacheSnipe\n\n  cachesnipe doctor [--config-dir DIR] [--stats-dir DIR]\n  cachesnipe models\n  cachesnipe why --session ID [--stats-dir DIR]\n  cachesnipe stats [--last Nd] [--stats-dir DIR]\n  cachesnipe compare --group-by model|provider [--last Nd] [--stats-dir DIR]\n  cachesnipe export --format json [--stats-dir DIR]\n\nReads stored snapshots; active sessions may not yet be reflected. --last filters whole sessions by last update.");
+    console.log("CacheSnipe\n\n  cachesnipe verify [--session ID] [--db PATH] [--json]\n  cachesnipe doctor [--config-dir DIR] [--stats-dir DIR]\n  cachesnipe models\n  cachesnipe why --session ID [--stats-dir DIR]\n  cachesnipe stats [--last Nd] [--stats-dir DIR]\n  cachesnipe compare --group-by model|provider [--last Nd] [--stats-dir DIR]\n  cachesnipe export --format json [--stats-dir DIR]\n\nReads stored snapshots; active sessions may not yet be reflected. --last filters whole sessions by last update.");
     return 0;
   }
   const [command, ...rest] = args;
@@ -243,5 +247,5 @@ export function runCli(args = process.argv.slice(2)) {
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   try { process.exitCode = runCli(); }
-  catch (error) { console.error(`CacheSnipe: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
+  catch (error) { console.error(`CacheSnipe: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = process.argv[2] === "verify" ? 2 : 1; }
 }

@@ -56,15 +56,15 @@ for (const layout of ["v1", "v2", "hybrid"]) {
 
     mkdirSync(join(root, "sessions"));
     const record = join(root, "sessions", "ses_fixture.json");
-    writeFileSync(record, JSON.stringify({ ...report.totals, turns: 1 }));
+    writeFileSync(record, JSON.stringify({ ...report.totals, coverage: { input: "complete", cacheRead: "complete", cacheWrite: "complete" }, turns: 1 }));
     assert.equal(verifyDatabase({ path, statsDir: root }).comparison, "partial");
-    writeFileSync(record, JSON.stringify({ ...report.totals, cacheRead: 300 }));
+    writeFileSync(record, JSON.stringify({ ...report.totals, coverage: { input: "complete", cacheRead: "complete", cacheWrite: "complete" }, cacheRead: 300 }));
     assert.equal(verifyDatabase({ path, statsDir: root }).comparison, "mismatch");
-    writeFileSync(record, JSON.stringify({ ...report.totals, cacheRead: "invalid" }));
+    writeFileSync(record, JSON.stringify({ ...report.totals, coverage: { input: "complete", cacheRead: "complete", cacheWrite: "complete" }, cacheRead: "invalid" }));
     const invalid = verifyDatabase({ path, statsDir: root, requireMatch: true });
     assert.equal(invalid.comparison, "unreadable");
     assert.equal(invalid.failures.length, 1);
-    writeFileSync(record, JSON.stringify(report.totals));
+    writeFileSync(record, JSON.stringify({ ...report.totals, coverage: { input: "complete", cacheRead: "complete", cacheWrite: "complete" } }));
     const threshold = verifyDatabase({ path, statsDir: root, minHit: 0.99, requireMatch: true });
     assert.equal(threshold.comparison, "matched");
     assert.equal(threshold.failures.length, 1);

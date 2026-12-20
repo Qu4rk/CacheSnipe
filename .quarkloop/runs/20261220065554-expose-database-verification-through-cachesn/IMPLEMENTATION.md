@@ -1,0 +1,1 @@
+Delegated verify to existing verifier, preserved error exit code and added installed CLI help smoke. 206 tests, typecheck, both wire checks and diff check passed. Verification behavior is covered by existing SQLite fixtures.

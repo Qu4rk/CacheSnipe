@@ -30,3 +30,7 @@ For unresolved legacy evidence, use the checkout's `npm run reconcile -- help`. 
 `cachesnipe why --session ID` reports recorded segment boundaries and changes. Segment totals can differ because the segments cover different numbers of turns. The command cannot establish a cause from a drop alone.
 
 The installer adds `/cache-doctor`, `/cache-why`, `/cache-models` and `/cache-compare`.
+
+## Database verification
+
+`cachesnipe verify --session ID --require-match` compares recorded OpenCode usage with the stored CacheSnipe snapshot. Use `--db PATH` and `--stats-dir DIR` for custom locations. `--min-hit RATIO`, `--reject-cold-resets` and `--json` are available. Without a session ID the most recent completed usage is selected. A missing comparable record fails when `--require-match` is set.
