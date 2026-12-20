@@ -33,7 +33,7 @@ import type { ResolvedOptions } from "./types.js";
  */
 
 export const PLUGIN_ID = "cachesnipe";
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "2.0.0-rc.1";
 export const DEFAULT_STATS_DIR = join(homedir(), ".local", "share", "opencode", "deepseek-cache");
 
 export const OPTIONAL_HOOKS = [

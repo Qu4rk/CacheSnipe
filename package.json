@@ -1,13 +1,13 @@
 {
   "name": "cachesnipe",
-  "version": "0.1.0",
+  "version": "2.0.0-rc.1",
   "private": true,
   "type": "module",
   "exports": {
     ".": "./dist/src/plugin.js",
     "./server": "./dist/src/plugin.js"
   },
-  "description": "OpenCode plugin that keeps the DeepSeek prompt prefix byte-identical so every turn after the first bills at cache-hit price.",
+  "description": "OpenCode plugin and CLI for observing prompt cache usage and preserving supported DeepSeek prefixes.",
   "license": "MIT",
   "author": "Elias Liasides <eliasliasides@users.noreply.github.com>",
   "repository": {
