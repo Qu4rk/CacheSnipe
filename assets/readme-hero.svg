@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title desc">
+<title id="title">CacheSnipe</title>
+<desc id="desc">An OpenCode plugin for observing prompt cache usage. A stable prefix is followed by new input.</desc>
+<rect width="1200" height="340" rx="20" fill="#111827"/>
+<g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<text x="52" y="70" fill="#67e8f9" font-size="20" font-weight="600" letter-spacing="2">OPENCODE PLUGIN</text>
+<text x="48" y="159" fill="#f8fafc" font-size="76" font-weight="750">CacheSnipe</text>
+<text x="52" y="213" fill="#cbd5e1" font-size="26">Understand and preserve</text>
+<text x="52" y="249" fill="#cbd5e1" font-size="26">your prompt cache.</text>
+<g font-family="ui-monospace, Menlo, monospace" font-size="20">
+<text x="680" y="73" fill="#cbd5e1">TURN 01</text>
+<text x="680" y="178" fill="#cbd5e1">TURN 02</text>
+<g fill="#0e7490">
+<rect x="680" y="86" width="110" height="42" rx="6"/><rect x="798" y="86" width="110" height="42" rx="6"/><rect x="916" y="86" width="110" height="42" rx="6"/>
+<rect x="680" y="191" width="110" height="42" rx="6"/><rect x="798" y="191" width="110" height="42" rx="6"/><rect x="916" y="191" width="110" height="42" rx="6"/>
+</g>
+<rect x="1034" y="86" width="110" height="42" rx="6" fill="#475569"/>
+<rect x="1034" y="191" width="110" height="42" rx="6" fill="#c2410c"/>
+<g fill="#f8fafc" text-anchor="middle">
+<text x="735" y="114">A</text><text x="853" y="114">B</text><text x="971" y="114">C</text><text x="1089" y="114">D</text>
+<text x="735" y="219">A</text><text x="853" y="219">B</text><text x="971" y="219">C</text><text x="1089" y="219">E</text>
+</g>
+<text x="680" y="277" fill="#67e8f9">Shared prefix</text><text x="1034" y="277" fill="#fdba74">New</text>
+</g></g></svg>
