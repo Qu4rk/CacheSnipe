@@ -1,0 +1,39 @@
+{
+  "base_commit": "fa48392525067bda43573f94b87e1679b4cdb9e0",
+  "blocked_from": null,
+  "blocker": null,
+  "candidate_head": "fa48392525067bda43573f94b87e1679b4cdb9e0",
+  "convergence_continue_count": 0,
+  "created_at": "2026-12-19T20:43:32Z",
+  "escalation_reason": null,
+  "last_convergence_action": null,
+  "last_convergence_actor": null,
+  "last_convergence_reason": null,
+  "last_review_fingerprints": {
+    "docs/CLI.md": "aaa1a754b0c89952b9878f6219cfc084c5e539d025c307003f2ea35464d07e75",
+    "scripts/cachesnipe.mjs": "80feac1960be5bca8991a0b4dbc66701050767906f243ae99b420ccd382ea922",
+    "scripts/cli.test.mjs": "da123d599448eca1af34d8e0355e9709de25dd5ac320e066112b28868ffb4e28"
+  },
+  "last_reviewed_head": "fa48392525067bda43573f94b87e1679b4cdb9e0",
+  "latest_verdict": "APPROVED",
+  "max_replans": 1,
+  "max_review_rounds": 3,
+  "phase": "APPROVED",
+  "plan_revision": 1,
+  "replan_count": 0,
+  "review_gate": {
+    "failed_required_ac": 0,
+    "open_findings": 0,
+    "unverified_required_ac": 0
+  },
+  "review_round": 2,
+  "run_id": "20261219204332-add-route-aware-cli-cache-comparison",
+  "schema_version": 2,
+  "senior_author_actor": null,
+  "senior_authored_delta": false,
+  "senior_recovery_active": false,
+  "senior_recovery_count": 0,
+  "senior_recovery_required": false,
+  "task": "Add route-aware CLI cache comparison",
+  "updated_at": "2026-12-20T06:48:09Z"
+}

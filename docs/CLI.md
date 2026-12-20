@@ -7,13 +7,16 @@ npm ci
 npm pack
 npm install --global ./cachesnipe-0.1.0.tgz
 cachesnipe stats --last 7d
+cachesnipe compare --group-by model --last 7d
 cachesnipe export --format json
 ```
 
 The installer and plugin are included in the tarball. For the existing checkout-based installation workflow, continue to use `./install.sh`.
 
-Both commands read the plugin's stored `aggregate.json` snapshot. They do not open or update the usage ledger. A snapshot can lag while sessions are active or if report publication has failed; it is not a live billing statement. `--last 7d` selects **whole sessions** by their most recent update: a session that began earlier still includes all of its recorded usage. Sessions without a valid last-update time are excluded from that filter and counted in the CLI output.
+These commands read the plugin's stored `aggregate.json` snapshot. They do not open or update the usage ledger. A snapshot can lag while sessions are active or if report publication has failed; it is not a live billing statement. `--last 7d` selects **whole sessions** by their most recent update: a session that began earlier still includes all of its recorded usage. Sessions without a valid last-update time are excluded from that filter and counted in the CLI output.
 
 Use `--stats-dir /absolute/path` when CacheSnipe writes its statistics to a custom directory. The JSON export contains an allowlist of route names, timestamps, host-reported counts/cost, coverage, unresolved-item counts and segments. It excludes prompt text, frozen blocks, local directories, hashes and free-form notes. Missing or unavailable metrics are `null`; partial data is labelled as such. Host-reported cache usage is not a controlled measurement of CacheSnipe's incremental benefit.
 
 For unresolved legacy evidence, use the checkout's `npm run reconcile -- help`. A mixed-order V2 session may remain partial if its events lack sufficient ordering evidence.
+
+`compare --group-by model` separates provider/model/variant routes; `--group-by provider` groups the observed segments by provider. The displayed cache share describes the available segments and is not proof that CacheSnipe caused an improvement. Usage absent from route segments, including older aggregate-only records, appears as **unallocated** rather than being assigned to the most recent model. An unknown residual remains unavailable; partial data never receives a precise cache-share percentage.

@@ -82,7 +82,11 @@ test("packaged binary runs from a clean offline temporary install", () => {
     const install = spawnSync("npm", ["install", "--ignore-scripts", "--offline", "--no-audit", "--no-fund", archive], { cwd: installDir, encoding: "utf8", env: { ...process.env, npm_config_cache: join(root, "cache") } });
     assert.equal(install.status, 0, install.stderr);
     const help = spawnSync(join(installDir, "node_modules", ".bin", "cachesnipe"), ["--help"], { encoding: "utf8" });
-    assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /stats/); assert.match(help.stdout, /export/);
+    assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /stats/); assert.match(help.stdout, /export/); assert.match(help.stdout, /compare/);
+    const statsDir = join(root, "packaged-stats"); mkdirSync(statsDir);
+    writeFileSync(join(statsDir, "aggregate.json"), JSON.stringify(fixture(Date.now())));
+    const compared = spawnSync(join(installDir, "node_modules", ".bin", "cachesnipe"), ["compare", "--group-by", "model", "--stats-dir", statsDir], { encoding: "utf8" });
+    assert.equal(compared.status, 0, compared.stderr); assert.match(compared.stdout, /provider=deepseek model=deepseek-flash/);
     const plugin = spawnSync(process.execPath, ["--input-type=module", "-e", "import('cachesnipe').then(m => { if (!m.default) process.exit(2); })"], { cwd: installDir, encoding: "utf8" });
     assert.equal(plugin.status, 0, plugin.stderr);
     const configDir = join(root, "opencode-config");
@@ -136,5 +140,110 @@ test("route fields reject absolute and traversal paths without echoing private v
     const accepted = run("export", "--format", "json", "--stats-dir", dir);
     assert.equal(accepted.status, 0, accepted.stderr);
     assert.equal(JSON.parse(accepted.stdout).sessions[0].modelID, "anthropic/claude-sonnet-4.5");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("compare groups observed route segments and keeps legacy residual unallocated", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-cli-compare-"));
+  try {
+    const now = Date.now();
+    const status = { input: "complete", cacheRead: "complete" };
+    const segment = (providerID, modelID, variant, cacheRead, input) => ({ providerID, modelID, variant, firstTurn: 1, lastTurn: 1, turns: 1, cacheRead, input, coverage: status });
+    const rows = [
+      { sessionID: "s1", providerID: "p2", modelID: "m", updatedAt: now, createdAt: now, turns: 2, cacheRead: 1000, missInput: 200, coverage: status,
+        segments: [segment("p1", "m", "fast", 600, 100), segment("p2", "m", null, 300, 50)] },
+      { sessionID: "s2", providerID: "p2", modelID: "m", updatedAt: now, createdAt: now, turns: 1, cacheRead: 200, missInput: 50, coverage: status,
+        segments: [segment("p2", "m", null, 200, 50)] },
+      { sessionID: "legacy", providerID: "p1", modelID: "m", updatedAt: now, createdAt: now, turns: 1, cacheRead: 400, missInput: 100, coverage: status, frozenBlocks: { env: "PRIVATE_PROMPT" } },
+    ];
+    writeFileSync(join(dir, "aggregate.json"), JSON.stringify(rows));
+    const result = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /provider=p1 model=m variant=fast.*cache read 600.*miss input 100/);
+    assert.match(result.stdout, /provider=p2 model=m.*cache read 500.*miss input 100/);
+    assert.match(result.stdout, /unallocated.*cache read 500.*miss input 150/i);
+    assert.match(result.stdout, /snapshot/i); assert.doesNotMatch(result.stdout, /PRIVATE_PROMPT|legacy/);
+    const byProvider = run("compare", "--group-by", "provider", "--stats-dir", dir);
+    assert.equal(byProvider.status, 0, byProvider.stderr); assert.match(byProvider.stdout, /p1.*cache read 600/); assert.match(byProvider.stdout, /p2.*cache read 500/);
+    rows[1].updatedAt = now - 10 * 86400000;
+    writeFileSync(join(dir, "aggregate.json"), JSON.stringify(rows));
+    const recent = run("compare", "--group-by", "model", "--last", "7d", "--stats-dir", dir);
+    assert.equal(recent.status, 0, recent.stderr); assert.match(recent.stdout, /provider=p2 model=m.*cache read 300/);
+    assert.deepEqual(readdirSync(dir), ["aggregate.json"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("compare preserves unknown residuals and never prints a precise incomplete rate", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-cli-compare-unknown-"));
+  try {
+    const now = Date.now();
+    writeFileSync(join(dir, "aggregate.json"), JSON.stringify([{ sessionID: "s", providerID: "p", modelID: "m", updatedAt: now,
+      cacheRead: 900, missInput: 100, coverage: { cacheRead: "partial", input: "partial" }, accountingUnresolved: 1,
+      segments: [{ providerID: "p", modelID: "m", cacheRead: 700, input: 50, firstTurn: 1, lastTurn: 1, turns: 1,
+        coverage: { cacheRead: "partial", input: "partial" } }] }]));
+    const result = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /provider=p model=m.*700 \(partial\).*50 \(partial\)/);
+    assert.match(result.stdout, /unallocated.*unavailable/i); assert.doesNotMatch(result.stdout, /\d+\.\d+%/);
+    assert.notEqual(run("compare", "--group-by", "price", "--stats-dir", dir).status, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("compare distinguishes a known zero residual and rejects inconsistent or overflowing totals", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-cli-compare-bounds-"));
+  try {
+    const now = Date.now(), status = { input: "complete", cacheRead: "complete" };
+    const session = { sessionID: "s", providerID: "p", modelID: "m", updatedAt: now, cacheRead: 150, missInput: 100, coverage: status,
+      segments: [{ providerID: "p", modelID: "m", cacheRead: 100, input: 100, firstTurn: 1, lastTurn: 1, turns: 1, coverage: status }] };
+    const file = join(dir, "aggregate.json");
+    writeFileSync(file, JSON.stringify([session]));
+    const output = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.equal(output.status, 0, output.stderr);
+    assert.match(output.stdout, /unallocated.*cache read 50.*miss input 0/);
+    session.segments[0].cacheRead = 151;
+    writeFileSync(file, JSON.stringify([session]));
+    const inconsistent = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.notEqual(inconsistent.status, 0); assert.equal(inconsistent.stdout, "");
+    session.cacheRead = Number.MAX_SAFE_INTEGER; session.missInput = Number.MAX_SAFE_INTEGER;
+    session.segments[0].cacheRead = Number.MAX_SAFE_INTEGER; session.segments[0].input = Number.MAX_SAFE_INTEGER;
+    writeFileSync(file, JSON.stringify([session]));
+    assert.notEqual(run("compare", "--group-by", "model", "--stats-dir", dir).status, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("compare never presents an unknown residual as a numeric zero", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-cli-compare-zero-"));
+  try {
+    const now = Date.now();
+    const complete = { input: "complete", cacheRead: "complete" };
+    const rows = [
+      { sessionID: "known", updatedAt: now, cacheRead: 0, missInput: 0, coverage: complete },
+      { sessionID: "partial", updatedAt: now, cacheRead: 100, missInput: 20, coverage: { input: "partial", cacheRead: "partial" },
+        segments: [{ providerID: "p", modelID: "m", cacheRead: 100, input: 20, coverage: { input: "partial", cacheRead: "partial" } }] },
+    ];
+    writeFileSync(join(dir, "aggregate.json"), JSON.stringify(rows));
+    const result = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /unallocated.*cache read unavailable.*miss input unavailable/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("compare labels distinguish residuals and slash-bearing route components", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cachesnipe-cli-compare-labels-"));
+  try {
+    const now = Date.now(), complete = { input: "complete", cacheRead: "complete" };
+    const row = (id, providerID, modelID, cacheRead, input) => ({ sessionID: id, updatedAt: now, cacheRead, missInput: input, coverage: complete,
+      segments: [{ providerID, modelID, cacheRead, input, firstTurn: 1, lastTurn: 1, turns: 1, coverage: complete }] });
+    const rows = [row("a", "p/a", "b", 80, 10), row("b", "p", "a/b", 60, 20), row("c", "unallocated", "m", 40, 5),
+      { sessionID: "legacy", updatedAt: now, cacheRead: 20, missInput: 10, coverage: complete }];
+    writeFileSync(join(dir, "aggregate.json"), JSON.stringify(rows));
+    const models = run("compare", "--group-by", "model", "--stats-dir", dir);
+    assert.equal(models.status, 0, models.stderr);
+    assert.match(models.stdout, /provider=p\/a model=b variant=\(none\).*cache read 80/);
+    assert.match(models.stdout, /provider=p model=a\/b variant=\(none\).*cache read 60/);
+    const providers = run("compare", "--group-by", "provider", "--stats-dir", dir);
+    assert.equal(providers.status, 0, providers.stderr);
+    assert.match(providers.stdout, /provider=unallocated.*cache read 40.*observed segment cache share/);
+    assert.match(providers.stdout, /unallocated \(no route attribution\).*cache read 20.*unallocated cache share/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
