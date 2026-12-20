@@ -63,7 +63,7 @@ function readSession(db, tables, id) {
         AND json_extract(data, '$.role') = 'assistant'
         AND json_extract(data, '$.error') IS NULL AND json_extract(data, '$.time.completed') IS NOT NULL
       ORDER BY time_created, id
-    `).iterate(id)) rows.set(row.id, row);
+    `).all(id)) rows.set(row.id, row);
     if (tables.has("part")) {
       markers.push(...db.prepare(`
         SELECT time_created AS time, 'compaction' AS type FROM part
@@ -83,7 +83,7 @@ function readSession(db, tables, id) {
          (type = 'assistant' AND json_extract(data, '$.error') IS NULL AND
           (json_extract(data, '$.finish') IS NOT NULL OR json_extract(data, '$.time.completed') IS NOT NULL)))
       ORDER BY seq
-    `).iterate(id)) {
+    `).all(id)) {
       if (row.type === "assistant") {
         if (numericUsage(row)) rows.set(row.id, row);
       } else markers.push(row);

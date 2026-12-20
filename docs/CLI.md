@@ -5,7 +5,7 @@ From a checkout, install dependencies and build the package, then create a local
 ```sh
 npm ci
 npm pack
-npm install --global ./cachesnipe-2.0.0-rc.2.tgz
+npm install --global ./cachesnipe-2.0.0-rc.3.tgz
 cachesnipe stats --last 7d
 cachesnipe compare --group-by model --last 7d
 cachesnipe export --format json
