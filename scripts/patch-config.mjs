@@ -465,6 +465,47 @@ export function ensurePluginEntry(text, spec, wanted, previousSpecs = [], preser
   return appendArrayItem(text, found.value, wanted);
 }
 
+function prepareV2Install(text, before, { pluginSpec, previousSpecs, mode, statsDir }) {
+  if (!Array.isArray(before.plugins)) throw new Error('"plugins" must be an array');
+  const root = rootObjectRange(text);
+  const found = member(text, "plugins");
+  if (!found || findKey(text, "plugins", found.value.end, root.end, 0)) throw new Error("Ambiguous plugins configuration");
+  const matches = [];
+  for (const [start, end] of arrayElementRanges(text, found.value)) {
+    const value = JSON.parse(stripJsonc(text.slice(start, end)));
+    const spec = typeof value === "string" ? value : value?.package;
+    if ([pluginSpec, ...previousSpecs].includes(spec)) matches.push({ start, end, value });
+  }
+  if (matches.length > 1) throw new Error("multiple CacheSnipe entries found");
+  const old = matches[0]?.value;
+  const oldOptions = typeof old === "object" && old !== null ? old.options : undefined;
+  if (oldOptions !== undefined && (!oldOptions || typeof oldOptions !== "object" || Array.isArray(oldOptions)))
+    throw new Error("CacheSnipe plugin options must be an object");
+  const options = { ...oldOptions };
+  if (mode !== undefined) { options.mode = mode; options.strictFreeze = mode === "strict"; }
+  if (statsDir !== undefined) options.statsDir = statsDir;
+  if (options.statsDir !== undefined && (typeof options.statsDir !== "string" || !options.statsDir)) throw new Error("Invalid statsDir");
+  const wanted = { ...(typeof old === "object" && old !== null ? old : {}), package: pluginSpec, options };
+  let patched;
+  if (matches.length) {
+    const match = matches[0];
+    if (typeof old === "object" && old !== null) {
+      let entry = text.slice(match.start, match.end);
+      entry = setMember(entry, valueRange(entry, 0), "package", pluginSpec);
+      const optionMember = member(entry, "options");
+      if (optionMember && optionMember.value.kind === "object") {
+        for (const [key, value] of Object.entries(options))
+          if (!isDeepStrictEqual(oldOptions?.[key], value))
+            entry = setMember(entry, member(entry, "options").value, key, value);
+      } else entry = setMember(entry, valueRange(entry, 0), "options", options);
+      patched = replaceRange(text, match, entry);
+    } else patched = replaceRange(text, match, JSON.stringify(wanted));
+  } else patched = appendArrayItem(text, found.value, wanted);
+  const expected = matches.length ? before.plugins.map(v => [pluginSpec, ...previousSpecs].includes(typeof v === "string" ? v : v?.package) ? wanted : v) : [...before.plugins, wanted];
+  if (!isDeepStrictEqual(JSON.parse(stripJsonc(patched)), { ...before, plugins: expected })) throw new Error("patch would change unrelated settings");
+  return { patched, statsDir: options.statsDir };
+}
+
 export function preparePluginInstall(text, { pluginSpec, previousSpecs, mode, statsDir }) {
   let before;
   try {
@@ -474,6 +515,10 @@ export function preparePluginInstall(text, { pluginSpec, previousSpecs, mode, st
   }
   if (!before || typeof before !== "object" || Array.isArray(before)) {
     throw new Error("OpenCode config must be an object");
+  }
+  if (Object.hasOwn(before, "plugins")) {
+    if (Object.hasOwn(before, "plugin")) throw new Error("Both plugin and plugins are present; resolve the configuration before installing");
+    return prepareV2Install(text, before, { pluginSpec, previousSpecs, mode, statsDir });
   }
   if (Object.hasOwn(before, "plugin") && !Array.isArray(before.plugin)) throw new Error('"plugin" must be an array');
   const root = rootObjectRange(text);

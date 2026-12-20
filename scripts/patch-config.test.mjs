@@ -192,3 +192,16 @@ test("installer retains a comment in an otherwise empty options tuple", () => {
   assert.match(patched, /keep settings note/);
   assert.deepEqual(parse(patched).plugin, [[OPTIONS.pluginSpec, {}]]);
 });
+
+test("V2 installer preserves plugin options and foreign settings", () => {
+  const text = '{\n // keep comment\n "plugins": [{"package":"old","options":{/* nested comment */"retentionDays":7}}, "foreign"], "other":42\n}';
+  const { patched, statsDir } = preparePluginInstall(text, { pluginSpec: "new", previousSpecs: ["old"], mode: "safe", statsDir: "/tmp/stats" });
+  const config = JSON.parse(stripJsonc(patched));
+  assert.match(patched, /keep comment/);
+  assert.match(patched, /nested comment/);
+  assert.equal(preparePluginInstall(patched, { pluginSpec: "new", previousSpecs: ["old"], mode: "safe", statsDir: "/tmp/stats" }).patched, patched);
+  assert.deepEqual(config.plugins, [{ package: "new", options: { retentionDays: 7, mode: "safe", strictFreeze: false, statsDir: "/tmp/stats" } }, "foreign"]);
+  assert.equal(config.other, 42);
+  assert.equal(statsDir, "/tmp/stats");
+  assert.throws(() => preparePluginInstall('{"plugin":[],"plugins":[]}', { pluginSpec: "new", previousSpecs: [] }), /Both/);
+});
