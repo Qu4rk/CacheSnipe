@@ -19,31 +19,29 @@ export function readDatabase(path, read) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = original();
     const liveWal = (statSync(wal, { throwIfNoEntry: false })?.size ?? 0) > 0;
-    const scratch = liveWal ? mkdtempSync(join(tmpdir(), "cachesnipe-verify-")) : undefined;
+    // SQLite URI parameters are not supported consistently by Node's
+    // DatabaseSync versions. Read a private copy in every case so opening
+    // the database cannot create or modify sidecars beside the source.
+    const scratch = mkdtempSync(join(tmpdir(), "cachesnipe-verify-"));
     try {
-      let source;
-      if (scratch) {
-        source = join(scratch, "snapshot.db");
-        copyFileSync(path, source, constants.COPYFILE_FICLONE);
+      const source = join(scratch, "snapshot.db");
+      copyFileSync(path, source, constants.COPYFILE_FICLONE);
+      if (liveWal) {
         copyFileSync(wal, `${source}-wal`, constants.COPYFILE_FICLONE);
-      } else {
-        const url = pathToFileURL(path);
-        url.searchParams.set("immutable", "1");
-        source = url.href;
       }
       if (before !== original()) continue;
       const db = new DatabaseSync(source, { readOnly: true });
       try {
         db.exec("BEGIN");
         const result = read(db);
-        if (scratch || before === original()) return result;
+        return result;
       } finally {
         db.close();
       }
     } catch (error) {
       if (before === original()) throw error;
     } finally {
-      if (scratch) rmSync(scratch, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
   throw new Error("OpenCode is updating its database. Try verification after the session is idle.");

@@ -419,7 +419,14 @@ test("shutdown joins an active V2 retry before disposing its resources", async (
         if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
       } },
     });
-    await entered;
+    // The plugin intentionally unrefs its retry timer. Keep the test process
+    // alive while waiting for that retry and fail promptly if it never runs.
+    let deadline;
+    try {
+      await Promise.race([entered, new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("V2 retry did not start")), 5000);
+      })]);
+    } finally { clearTimeout(deadline); }
     const closing = cleanup().then(() => { finished = true; });
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(disposed, false); assert.equal(finished, false);
